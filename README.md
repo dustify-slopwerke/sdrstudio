@@ -1,6 +1,7 @@
 # SDR Studio
 
 ![CI](https://github.com/dustify-slopwerke/sdrstudio/actions/workflows/ci.yml/badge.svg)
+![AppImage](https://github.com/dustify-slopwerke/sdrstudio/actions/workflows/appimage.yml/badge.svg)
 
 SDR Studio is a digital-first SDR receiver for Linux, built on the
 [`wavecore`](https://github.com/dustify-slopwerke/wavecore) softmodem library.
@@ -61,6 +62,26 @@ see [`docs/FEATURES.md`](docs/FEATURES.md).
 The SDRplay API service (`sdrplay_apiService`) must be running. Backends are
 loaded at runtime, so the app still starts if one is missing and other devices
 remain selectable.
+
+## Linux AppImage
+
+Tagged releases publish a self-contained x86_64 AppImage
+(`sdrstudio-<version>-x86_64.AppImage`) built by the AppImage workflow; manual
+runs also upload it as a workflow artifact. On a normal desktop:
+
+```sh
+chmod +x sdrstudio-*.AppImage
+./sdrstudio-*.AppImage
+# On systems without FUSE:
+./sdrstudio-*.AppImage --appimage-extract-and-run
+```
+
+The bundle includes the GUI binary, desktop entry, icon, licences/notices,
+and the FFmpeg libraries needed for DVB video tiles. It expects host ALSA,
+GL/Vulkan and Wayland/X11 desktop libraries, and does not bundle the optional
+SDRplay API/RTL-SDR/HackRF libraries or speech/audio codec libraries. See
+[`packaging/README.md`](packaging/README.md) for local builds, tool checksums
+and licensing details.
 
 ## Requirements and build
 

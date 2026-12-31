@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SDR Studio
+Comment=Digital-first SDR receiver and multi-protocol decoder
+Exec=sdrstudio
+Icon=sdrstudio
+Terminal=false
+Categories=AudioVideo;Audio;HamRadio;
+Keywords=SDR;radio;APRS;AX.25;decoder;ham;
+StartupWMClass=sdrstudio
