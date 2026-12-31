@@ -6394,6 +6394,15 @@ pub fn spawn(
             let cfg = thread_config.read().clone();
             let channel_id = thread_channel_id.load(Ordering::Relaxed);
             while let Ok(block) = rx.try_recv() {
+                // Stop may arrive before the thread has processed its first
+                // block.  Initialize the engine here too so the final drain
+                // does not silently drop queued audio (and its final flush).
+                if engine.is_none() {
+                    engine = Some(DecodeEngine::for_config(&cfg, thread_sstv_live.as_ref()));
+                    engine_cfg = Some(cfg.clone());
+                    mode = Some(cfg.mode);
+                    origin = None;
+                }
                 thread_stats.blocks.fetch_add(1, Ordering::Relaxed);
                 thread_stats
                     .audio_samples
