@@ -70,7 +70,7 @@ quick start.
   show `id  kind  channel · programme`, multiscreen tiles show
   `channel · programme`, and the single-channel full-window bar shows
   `channel · programme number · programme`. See
-  [DVB_EPG.md](DVB_EPG.md) for EPG details and limitations.
+  [DVB_EPG.md](../DVB_EPG.md) for EPG details and limitations.
 - **SSTV slow-scan television**: the shared wavecore SSTV decoder runs
   live on a channel with mode override, automatic passband calibration,
   slant correction and manual offset persisted per channel. Live diag shows
