@@ -25,7 +25,8 @@ jobs:
             libavcodec-dev libavutil-dev libswscale-dev libavfilter-dev \
             libxkbcommon-dev libwayland-dev \
             patchelf squashfs-tools file desktop-file-utils \
-            xvfb libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
+            libxkbcommon-x11-0 libxcb-xkb1 libgl1-mesa-dri libglx-mesa0 \
+            libegl1 libvulkan1 mesa-vulkan-drivers xvfb
       - name: Download pinned AppImage tools
         run: |
           set -euo pipefail
