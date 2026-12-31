@@ -83,16 +83,25 @@ SDRplay API/RTL-SDR/HackRF libraries or speech/audio codec libraries. See
 [`packaging/README.md`](packaging/README.md) for local builds, tool checksums
 and licensing details.
 
+## Releases
+
+Tagged releases (`vX.Y.Z`) publish the GitHub source archives,
+`sdrstudio-<version>-x86_64.AppImage` with a matching `.sha256` checksum, and
+`sdrstudio-<version>-x86_64-windows.zip` with a matching `.sha256` checksum.
+See [`RELEASING.md`](RELEASING.md) for the versioning policy and release
+checklist, and [`CHANGELOG.md`](CHANGELOG.md) for release history.
+
 ## Requirements and build
 
 - Linux with ALSA (`pkg-config` + ALSA headers) and a Wayland or X11 desktop
   with wgpu-compatible graphics.
-- Windows x86_64 builds are available as CI artifacts (experimental, compiled
-  but not hardware-tested): the GUI and headless tools build for the MSVC
-  target using CPAL/WASAPI audio. DVB video tiles are disabled unless FFmpeg
-  development libraries are discoverable via `pkg-config`; SDRplay API,
-  RTL-SDR and HackRF DLLs and codec libraries remain optional host installs.
-  Config/data fall back to `%APPDATA%`/`%LOCALAPPDATA%`.
+- Windows x86_64 builds are available as CI artifacts and release assets
+  (`sdrstudio-<version>-x86_64-windows.zip`; experimental, compiled but not
+  hardware-tested): the GUI and headless tools build for the MSVC target using
+  CPAL/WASAPI audio. DVB video tiles are disabled unless FFmpeg development
+  libraries are discoverable via `pkg-config`; SDRplay API, RTL-SDR and HackRF
+  DLLs and codec libraries remain optional host installs. Config/data fall
+  back to `%APPDATA%`/`%LOCALAPPDATA%`.
 - Rust with edition 2024 support (Rust 1.85 or newer; tested on current
   stable).
 - Debian/Ubuntu build packages:

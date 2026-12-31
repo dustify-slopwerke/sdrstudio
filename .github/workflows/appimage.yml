@@ -45,20 +45,29 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Build release binary
         run: cargo build --release --locked
-      - name: Build AppImage
+      - name: Determine version
+        id: version
         run: |
           set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             version="${GITHUB_REF_NAME#v}"
+            if [[ "$version" != "$cargo_version" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version $cargo_version" >&2
+              exit 1
+            fi
           else
-            version="0.1.0-dev.${GITHUB_SHA:0:7}"
+            version="${cargo_version}-dev.${GITHUB_SHA:0:7}"
           fi
           echo "AppImage version: $version"
-          VERSION="$version" packaging/build_appimage.sh
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build AppImage
+        run: packaging/build_appimage.sh
       - name: Smoke test AppImage
         run: |
           set -euo pipefail
-          appimage=$(ls dist/sdrstudio-*.AppImage | head -n 1)
+          appimage=$(ls dist/sdrstudio-*-x86_64.AppImage | head -n 1)
           echo "Testing $appimage"
           file "$appimage"
           "$appimage" --appimage-extract >/dev/null
@@ -75,11 +84,15 @@ jobs:
             exit "$status"
           fi
           rm -rf squashfs-root
+          base=$(basename "$appimage")
+          (cd dist && sha256sum "$base" > "$base.sha256")
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4
         with:
           name: sdrstudio-appimage
-          path: dist/sdrstudio-*.AppImage
+          path: |
+            dist/sdrstudio-*-x86_64.AppImage
+            dist/sdrstudio-*-x86_64.AppImage.sha256
           if-no-files-found: error
           retention-days: 14
       - name: Attach AppImage to GitHub Release
@@ -89,6 +102,10 @@ jobs:
         run: |
           set -euo pipefail
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" --title "SDR Studio $GITHUB_REF_NAME" --generate-notes || true
           fi
-          gh release upload "$GITHUB_REF_NAME" dist/sdrstudio-*.AppImage --clobber
+          for _ in 1 2 3 4 5; do
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break
+            sleep 2
+          done
+          gh release upload "$GITHUB_REF_NAME" dist/sdrstudio-*-x86_64.AppImage dist/sdrstudio-*-x86_64.AppImage.sha256 --clobber

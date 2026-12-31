@@ -32,8 +32,8 @@ Then:
 
 ```sh
 cargo build --release --locked
-VERSION=0.1.0 packaging/build_appimage.sh
-# -> dist/sdrstudio-0.1.0-x86_64.AppImage
+VERSION=0.1.2 packaging/build_appimage.sh
+# -> dist/sdrstudio-0.1.2-x86_64.AppImage
 ```
 
 `LINUXDEPLOY` / `APPIMAGETOOL` can point at extracted helper binaries instead of

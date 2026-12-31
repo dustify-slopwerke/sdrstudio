@@ -2684,7 +2684,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sdrstudio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3362,8 +3362,8 @@ dependencies = [
 
 [[package]]
 name = "wavecore"
-version = "0.1.1"
-source = "git+https://github.com/dustify-slopwerke/wavecore.git?tag=v0.1.1#3c9393cce613dd110a990298edc04d9407f3420c"
+version = "0.1.2"
+source = "git+https://github.com/dustify-slopwerke/wavecore.git?tag=v0.1.2#7934f4d5833c9905b859ffa33a97da9f84f7b88f"
 dependencies = [
  "alsa",
  "anyhow",
