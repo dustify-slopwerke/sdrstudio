@@ -1,0 +1,732 @@
+//! Shared programme presentation timeline for DVB-T / DVB-T2 audio and video.
+//!
+//! Audio and video PES packets of one programme carry PTS values on the same
+//! 90 kHz clock.  Video is therefore scheduled against the audio actually
+//! reaching the sound card instead of against an independent wall-clock
+//! estimate derived from PCR/decode times.  The monitor output ring is
+//! addressed in absolute frames ([`crate::audio::MonitorStats`]); decoded
+//! audio chunks are placed at the ring frame their PTS maps to, and video
+//! frames are presented when the audible frame position reaches their PTS.
+//!
+//! 90 kHz ticks and 48 kHz samples relate exactly: 15 ticks per 8 samples.
+//! All mapping uses integer arithmetic on unrolled PTS values (the transport
+//! stream carries a 33-bit counter that wraps every ~26.5 hours).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use crate::audio::{AUDIO_RATE, MonitorClock};
+
+/// Playout buffer lead for audio placed on the monitor ring (0.5 s at 48 kHz).
+/// Large enough to absorb decoder/FEC stalls and DSP batching jitter.
+pub const AUDIO_LEAD_FRAMES: u64 = 24_000;
+/// If a chunk maps further ahead than this, re-anchor the programme timeline
+/// at the live edge rather than stretching the buffer indefinitely.
+pub const MAX_AUDIO_LEAD_FRAMES: i64 = AUDIO_LEAD_FRAMES as i64 + 12_000; // 0.75 s
+/// A chunk mapped further behind than this re-anchors instead of being
+/// trimmed; smaller lateness is trimmed so audio catches up to live edge.
+const MAX_AUDIO_LATE_FRAMES: i64 = 2 * 48_000;
+/// PTS jump considered a timeline discontinuity (matching the previous PCR
+/// tolerances: backwards > 0.5 s, forwards > 5 s).
+pub const PTS_BACKWARD_TOLERANCE: i64 = 45_000;
+pub const PTS_FORWARD_SLACK: i64 = 450_000;
+/// Display lead: a frame is selected slightly before its PTS so it is on
+/// screen at the target picture time (half a 60 Hz refresh at 90 kHz ticks).
+pub const DISPLAY_LEAD_TICKS: i64 = 720;
+/// Extra delay before a free-running (video-only / unselected) programme
+/// starts presenting, absorbing JIT decode gaps.
+const VIDEO_START_DELAY: Duration = Duration::from_millis(120);
+/// How long a programme expected to receive audio waits for its first chunk
+/// before falling back to a free-running PTS clock.
+const AUDIO_WAIT_TIMEOUT: Duration = Duration::from_millis(600);
+/// Keep at most this many recent audio segments (30-60 s of typical chunks).
+const MAX_SEGMENTS: usize = 512;
+
+const PTS_MASK: u64 = (1u64 << 33) - 1;
+const PTS_WRAP: i64 = 1i64 << 33;
+const PTS_HALF: i64 = 1i64 << 32;
+
+/// One placed audio chunk mapped onto absolute monitor-bus frames.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioSegment {
+    pub start_frame: u64,
+    pub frames: u64,
+    pub start_pts: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimelineStats {
+    pub audio_chunks_placed: u64,
+    pub audio_frames_placed: u64,
+    pub audio_frames_trimmed: u64,
+    pub audio_reanchors: u64,
+    pub resets: u64,
+    /// Latest audio lead error relative to the target lead (frames at 48 kHz).
+    pub lead_frames: i64,
+    /// Current clock-drift correction in ppm applied to the PTS->frame map.
+    pub rate_ppm: i32,
+}
+
+struct TimelineState {
+    generation: u64,
+    /// Audio chunks in increasing monitor-bus frame order.
+    segments: VecDeque<AudioSegment>,
+    /// Last raw PTS seen and its unrolled 90 kHz value.
+    pts_ref: Option<(u64, i64)>,
+    /// Anchor of the first chunk waiting to be placed (pts, target frame),
+    /// persisted while its lead is being filled so repeated scheduling calls
+    /// do not move the target.
+    pending_anchor: Option<(i64, i64)>,
+    /// PTS anchor of the placed audio timeline (unrolled pts, bus frame).
+    /// Drift scaling is applied relative to this anchor so ppm corrections
+    /// accumulate over many chunks instead of rounding away per chunk.
+    map_base: Option<(i64, i64)>,
+    /// Free-running wall anchor: PTS value at the given instant.  Used when
+    /// the programme is not the live audio source (video-only tiles, muted
+    /// monitor) and updated whenever the audio clock is sampled so a later
+    /// fallback continues smoothly.
+    free_anchor: Option<(Instant, i64)>,
+    /// Whether this programme is the selected audio programme (its video
+    /// should wait briefly for the audio clock instead of free-running).
+    audio_expected: bool,
+    /// First video frame arrival while waiting for audio.
+    video_wait_since: Option<Instant>,
+    /// Slow clock-drift correction for the PTS -> monitor-bus frame map
+    /// (1.0 = nominal 15/8 ticks per sample).  Adjusted in ppm steps when
+    /// the measured playout lead drifts away from AUDIO_LEAD_FRAMES; small
+    /// overlap/silence slips at chunk boundaries absorb the difference so
+    /// lead stays bounded without periodic whole-buffer jumps.
+    rate_scale: f64,
+    last_scale_update: Option<Instant>,
+    /// Smoothed lead error (frames) used by the clock-drift tracker.
+    lead_avg_frames: f64,
+    stats: TimelineStats,
+}
+
+/// Presentation timeline for one programme of a multiplex.
+pub struct ProgramTimeline {
+    program: u16,
+    clock: Option<Arc<MonitorClock>>,
+    state: Mutex<TimelineState>,
+}
+
+impl ProgramTimeline {
+    pub fn new(program: u16, clock: Option<Arc<MonitorClock>>) -> Arc<Self> {
+        Arc::new(Self {
+            program,
+            clock,
+            state: Mutex::new(TimelineState {
+                generation: 1,
+                segments: VecDeque::new(),
+                pts_ref: None,
+                pending_anchor: None,
+                map_base: None,
+                free_anchor: None,
+                audio_expected: false,
+                video_wait_since: None,
+                rate_scale: 1.0,
+                last_scale_update: None,
+                lead_avg_frames: 0.0,
+                stats: TimelineStats::default(),
+            }),
+        })
+    }
+
+    pub fn program(&self) -> u16 {
+        self.program
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.lock().generation
+    }
+
+    /// Clear all audio/video mapping (tune, programme change, discontinuity).
+    /// `audio_expected` marks the programme the user selected for audio.
+    pub fn reset(&self, audio_expected: bool) {
+        let mut st = self.state.lock();
+        st.generation = st.generation.wrapping_add(1).max(1);
+        st.segments.clear();
+        st.pts_ref = None;
+        st.pending_anchor = None;
+        st.map_base = None;
+        st.free_anchor = None;
+        st.audio_expected = audio_expected;
+        st.video_wait_since = None;
+        st.rate_scale = 1.0;
+        st.last_scale_update = None;
+        st.lead_avg_frames = 0.0;
+        st.stats.rate_ppm = 0;
+        st.stats.resets += 1;
+    }
+
+    pub fn set_audio_expected(&self, expected: bool) {
+        let mut st = self.state.lock();
+        st.audio_expected = expected;
+        if expected {
+            st.video_wait_since = None;
+        }
+    }
+
+    pub fn is_audio_expected(&self) -> bool {
+        self.state.lock().audio_expected
+    }
+
+    pub fn stats(&self) -> TimelineStats {
+        self.state.lock().stats
+    }
+
+    /// Unroll a raw 33-bit PTS against the timeline reference.
+    fn unroll_locked(st: &mut TimelineState, raw: u64) -> i64 {
+        let raw = raw & PTS_MASK;
+        match st.pts_ref {
+            None => {
+                let value = raw as i64;
+                st.pts_ref = Some((raw, value));
+                value
+            }
+            Some((reference_raw, reference_value)) => {
+                let mut delta = raw as i64 - reference_raw as i64;
+                if delta > PTS_HALF {
+                    delta -= PTS_WRAP;
+                } else if delta < -PTS_HALF {
+                    delta += PTS_WRAP;
+                }
+                let value = reference_value + delta;
+                st.pts_ref = Some((raw, value));
+                value
+            }
+        }
+    }
+
+    /// Map a PTS value to the absolute monitor-bus frame where its first
+    /// sample should be placed.  Anchors to `written + AUDIO_LEAD_FRAMES` on
+    /// the first chunk after reset and after a discontinuity; otherwise
+    /// derives the frame from the most recent audio segment.
+    pub fn audio_target_frame(&self, raw_pts: u64, written: u64, _now: Instant) -> i64 {
+        let mut st = self.state.lock();
+        let pts = Self::unroll_locked(&mut st, raw_pts);
+        let written_i = written as i64;
+        let scale = st.rate_scale;
+        let frames_for = |delta_ticks: i64| -> i64 {
+            ((delta_ticks as f64) * (8.0 / 15.0) * scale).round() as i64
+        };
+        let mut reanchor = false;
+        let mut target = written_i + AUDIO_LEAD_FRAMES as i64;
+        if st.segments.is_empty() {
+            match st.pending_anchor {
+                Some((anchor_pts, anchor_frame)) => {
+                    let delta = pts - anchor_pts;
+                    if delta < -PTS_BACKWARD_TOLERANCE || delta > PTS_FORWARD_SLACK {
+                        reanchor = true;
+                    } else {
+                        target = anchor_frame + frames_for(delta);
+                        if target > written_i + MAX_AUDIO_LEAD_FRAMES
+                            || target < written_i - MAX_AUDIO_LATE_FRAMES
+                        {
+                            reanchor = true;
+                        }
+                    }
+                }
+                None => reanchor = true,
+            }
+        } else {
+            let last = *st.segments.back().expect("non-empty segments");
+            let last_end_pts = last.start_pts + ((last.frames as i128 * 15) / 8) as i64;
+            let end_delta = pts - last_end_pts;
+            let (base_pts, base_frame) = st
+                .map_base
+                .unwrap_or((last.start_pts, last.start_frame as i64));
+            let predicted = base_frame + frames_for(pts - base_pts);
+            if end_delta < -PTS_BACKWARD_TOLERANCE || end_delta > PTS_FORWARD_SLACK {
+                reanchor = true;
+            } else if predicted > written_i + MAX_AUDIO_LEAD_FRAMES {
+                reanchor = true;
+            } else if predicted < written_i - MAX_AUDIO_LATE_FRAMES {
+                reanchor = true;
+            } else {
+                target = predicted;
+            }
+        }
+        if reanchor {
+            st.segments.clear();
+            st.map_base = None;
+            st.free_anchor = None;
+            st.video_wait_since = None;
+            st.stats.audio_reanchors += 1;
+            target = written_i + AUDIO_LEAD_FRAMES as i64;
+            st.pending_anchor = Some((pts, target));
+            st.stats.lead_frames = 0;
+        }
+        target
+    }
+
+    /// Feed the clock-drift tracker with a newly arrived audio chunk and the
+    /// absolute monitor-bus frame written when it was enqueued.  Called once
+    /// per decode burst so repeated scheduling polls and burst lookahead do
+    /// not masquerade as drift.  The smoothed lead error nudges the
+    /// PTS->frame rate by a few ppm per second when it leaves a +/-100 ms
+    /// band, keeping the playout buffer centred without periodic jumps.
+    pub fn note_audio_arrival(&self, raw_pts: u64, written: u64, now: Instant) {
+        let mut st = self.state.lock();
+        let pts = Self::unroll_locked(&mut st, raw_pts);
+        let (base_pts, base_frame) = match st.map_base {
+            Some(base) => base,
+            None => match st.pending_anchor {
+                Some((p, f)) => (p, f),
+                None => return,
+            },
+        };
+        let scale = st.rate_scale;
+        let predicted = base_frame
+            + ((pts - base_pts) as f64 * (8.0 / 15.0) * scale).round() as i64;
+        let error = predicted - (written as i64 + AUDIO_LEAD_FRAMES as i64);
+        st.stats.lead_frames = error;
+        // Exponentially smoothed lead; bursts from T2 FEC frames add
+        // short-lived lookahead which averages out.
+        st.lead_avg_frames += (error as f64 - st.lead_avg_frames) * 0.08;
+        let last_update = *st.last_scale_update.get_or_insert(now);
+        let dt = now.saturating_duration_since(last_update).as_secs_f64();
+        if dt >= 0.5 {
+            st.last_scale_update = Some(now);
+            const DEADBAND_FRAMES: f64 = 4_800.0; // 100 ms
+            let step = 0.000_004 * dt.min(2.0); // 4 ppm per second
+            if st.lead_avg_frames > DEADBAND_FRAMES {
+                st.rate_scale = (st.rate_scale - step).max(0.9985);
+            } else if st.lead_avg_frames < -DEADBAND_FRAMES {
+                st.rate_scale = (st.rate_scale + step).min(1.0015);
+            }
+            st.stats.rate_ppm = ((st.rate_scale - 1.0) * 1_000_000.0).round() as i32;
+        }
+    }
+
+    /// Record a chunk that was actually mixed into the monitor output.
+    /// `skip_frames` leading frames were trimmed as overdue; `placed_frames`
+    /// samples now start at absolute bus frame `start_frame`.
+    pub fn record_audio(
+        &self,
+        start_frame: u64,
+        raw_pts: u64,
+        skip_frames: u64,
+        placed_frames: u64,
+        now: Instant,
+    ) {
+        if placed_frames == 0 {
+            return;
+        }
+        let mut st = self.state.lock();
+        let base_pts = Self::unroll_locked(&mut st, raw_pts);
+        let mut start_frame = start_frame;
+        let mut start_pts = base_pts + ((skip_frames as i128 * 15) / 8) as i64;
+        let mut frames = placed_frames;
+        // Chunks are normally placed in order; if an overlapping/out-of-order
+        // chunk arrives, trim its overlapped head so segment lookups stay
+        // unambiguous.
+        if let Some(last) = st.segments.back().copied() {
+            let last_end = last.start_frame.saturating_add(last.frames);
+            if start_frame < last_end {
+                let overlap = last_end - start_frame;
+                if overlap >= frames {
+                    st.stats.audio_frames_trimmed += frames;
+                    return;
+                }
+                st.stats.audio_frames_trimmed += overlap;
+                start_frame = last_end;
+                start_pts += ((overlap as i128 * 15) / 8) as i64;
+                frames -= overlap;
+            }
+        }
+        st.pending_anchor = None;
+        if st.map_base.is_none() || skip_frames > 0 {
+            st.map_base = Some((start_pts, start_frame as i64));
+        }
+        st.segments.push_back(AudioSegment {
+            start_frame,
+            frames,
+            start_pts,
+        });
+        st.stats.audio_chunks_placed += 1;
+        st.stats.audio_frames_placed += frames;
+        st.stats.audio_frames_trimmed += skip_frames;
+        st.free_anchor = Some((now, start_pts));
+        while st.segments.len() > MAX_SEGMENTS {
+            st.segments.pop_front();
+        }
+    }
+
+    fn pts_at_frame_locked(st: &TimelineState, frame: i64) -> Option<i64> {
+        if st.segments.is_empty() {
+            return None;
+        }
+        // Find the last segment whose start is at or before `frame`.
+        let mut chosen: Option<&AudioSegment> = None;
+        for seg in &st.segments {
+            if seg.start_frame as i64 <= frame {
+                chosen = Some(seg);
+            } else {
+                break;
+            }
+        }
+        let seg = chosen.unwrap_or(&st.segments[0]);
+        let offset = frame - seg.start_frame as i64;
+        Some(seg.start_pts + ((offset as i128 * 15) / 8) as i64)
+    }
+
+    /// Current presentation-time PTS (unrolled) for the programme.
+    ///
+    /// `audio_live` is true when this programme is the one whose audio is
+    /// being routed to the monitor output.  In that case the audible ring
+    /// frame from the sound-card callback is mapped back to PTS; otherwise
+    /// the timeline free-runs at 1x from the last known PTS.
+    pub fn now_pts(&self, now: Instant, audio_live: bool) -> Option<i64> {
+        let mut st = self.state.lock();
+        let mut pts = None;
+        if audio_live
+            && !st.segments.is_empty()
+            && let Some(clock) = &self.clock
+            && clock
+                .last_progress_at()
+                .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(250))
+            && let Some(audible) = clock.audible_frame_at(now)
+            && let Some(mapped) = Self::pts_at_frame_locked(&st, audible as i64)
+        {
+            pts = Some(mapped);
+        }
+        let pts = match pts {
+            Some(pts) => pts,
+            None => {
+                let (anchor_at, anchor_pts) = st.free_anchor?;
+                let delta_ns = if now >= anchor_at {
+                    now.saturating_duration_since(anchor_at).as_nanos() as i128
+                } else {
+                    -(anchor_at.saturating_duration_since(now).as_nanos() as i128)
+                };
+                anchor_pts + (delta_ns * 90_000 / 1_000_000_000) as i64
+            }
+        };
+        st.free_anchor = Some((now, pts));
+        Some(pts)
+    }
+
+    /// Convert a video frame's raw PTS to its unrolled value and make sure a
+    /// free-running anchor exists when the programme is not waiting on audio.
+    pub fn video_pts(&self, raw_pts: u64, now: Instant) -> (u64, i64) {
+        let mut st = self.state.lock();
+        let pts = Self::unroll_locked(&mut st, raw_pts);
+        if st.segments.is_empty() {
+            let wait_since = *st.video_wait_since.get_or_insert(now);
+            let expired = !st.audio_expected
+                || now.saturating_duration_since(wait_since) >= AUDIO_WAIT_TIMEOUT;
+            if expired && st.free_anchor.is_none() {
+                st.free_anchor = Some((now + VIDEO_START_DELAY, pts));
+            }
+        }
+        (st.generation, pts)
+    }
+
+    /// Unroll a video PTS for the current generation without anchoring.
+    pub fn unroll_video_pts(&self, raw_pts: u64, now: Instant) -> (u64, i64) {
+        self.video_pts(raw_pts, now)
+    }
+
+    /// Force a free-running anchor to `pts` at `now + delay`, e.g. for tests
+    /// or streams with no audio.
+    pub fn anchor_free_run(&self, pts: i64, now: Instant) {
+        let mut st = self.state.lock();
+        if st.free_anchor.is_none() {
+            st.free_anchor = Some((now + VIDEO_START_DELAY, pts));
+        }
+    }
+
+}
+
+/// Convert a frame count at 48 kHz to 90 kHz ticks (rounded toward zero;
+/// exact for multiples of 8 frames, sub-tick error otherwise).
+pub fn frames_to_ticks(frames: u64) -> i64 {
+    ((frames as i128 * 15) / 8) as i64
+}
+
+/// Advance a raw 33-bit PTS by `frames` 48 kHz samples.
+pub fn advance_pts_raw(raw_pts: u64, frames: u64) -> u64 {
+    let ticks = frames_to_ticks(frames) as u64;
+    raw_pts.wrapping_add(ticks) & PTS_MASK
+}
+
+/// Seconds represented by `ticks` at 90 kHz.
+pub fn ticks_to_secs(ticks: i64) -> f64 {
+    ticks as f64 / 90_000.0
+}
+
+/// Frames (48 kHz) represented by `ticks` at 90 kHz.
+pub fn ticks_to_frames(ticks: i64) -> f64 {
+    ticks as f64 * AUDIO_RATE / 90_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{MonitorBus, MonitorClock};
+
+    fn attach_clock() -> (Arc<MonitorClock>, Arc<MonitorBus>, Arc<crate::audio::MonitorStats>) {
+        let (bus, _consumer) = MonitorBus::new(96_000);
+        let stats = bus.stats();
+        let clock = MonitorClock::new();
+        clock.attach(bus.clone());
+        (clock, bus, stats)
+    }
+
+    #[test]
+    fn pts_unrolls_across_33_bit_wrap() {
+        let tl = ProgramTimeline::new(1, None);
+        let near_end = PTS_MASK - 10_000;
+        let frame = tl.audio_target_frame(near_end, 1000, Instant::now());
+        assert_eq!(frame, 1000 + AUDIO_LEAD_FRAMES as i64);
+        // Same timeline continued 20_000 ticks later, across the wrap.
+        let after_wrap = 10_000u64;
+        let frame2 = tl.audio_target_frame(after_wrap, 1000, Instant::now());
+        let expected = frame
+            + ((20_000i128 * 8) / 15) as i64;
+        assert!(
+            (frame2 - expected).abs() <= 1,
+            "frame2={frame2} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn audio_target_anchors_with_lead_and_maps_rate() {
+        let tl = ProgramTimeline::new(1, None);
+        let start = tl.audio_target_frame(90_000, 5_000, Instant::now());
+        assert_eq!(start, 5_000 + AUDIO_LEAD_FRAMES as i64);
+        // 48 kHz samples = 1.875 ticks each: 8_000 frames = 15_000 ticks.
+        let later = tl.audio_target_frame(90_000 + 15_000, 5_000, Instant::now());
+        let expected = start + 8_000;
+        assert!((later - expected).abs() <= 1, "later={later} expected={expected}");
+    }
+
+    #[test]
+    fn discontinuity_reanchors_at_live_edge() {
+        let tl = ProgramTimeline::new(1, None);
+        let start = tl.audio_target_frame(90_000, 10_000, Instant::now());
+        assert_eq!(start, 10_000 + AUDIO_LEAD_FRAMES as i64);
+        // Backward jump > 0.5 s: re-anchor to written + lead.
+        let back = tl.audio_target_frame(90_000 - 90_000, 20_000, Instant::now());
+        assert_eq!(back, 20_000 + AUDIO_LEAD_FRAMES as i64);
+        // Forward jump > 5 s: re-anchor too.
+        let fwd = tl.audio_target_frame(90_000 + 90_000 * 10, 30_000, Instant::now());
+        assert_eq!(fwd, 30_000 + AUDIO_LEAD_FRAMES as i64);
+    }
+
+    #[test]
+    fn audio_clock_maps_audible_frame_to_pts() {
+        let (clock, _bus, stats) = attach_clock();
+        let tl = ProgramTimeline::new(1, Some(clock));
+        let t0 = Instant::now();
+        // Place a 0.5 s segment starting at frame 24_000 with PTS 90_000.
+        tl.record_audio(24_000, 90_000, 0, 24_000, t0);
+        // The callback reports frame 24_000 audible at t0.
+        stats.test_record_callback(24_000, 0, 24_000, t0);
+        let pts = tl.now_pts(t0, true).expect("mapped pts");
+        assert!((pts - 90_000).abs() <= 1, "pts={pts}");
+        // Half a second later (24_000 frames later) audible reaches 48_000:
+        // PTS advances by 45_000 ticks / 0.5 s.
+        let later = t0 + Duration::from_millis(500);
+        stats.test_record_callback(24_000, 0, 48_000, later);
+        let pts2 = tl.now_pts(later, true).expect("mapped pts");
+        let expected = 90_000 + 45_000;
+        assert!((pts2 - expected).abs() <= 2, "pts2={pts2} expected={expected}");
+    }
+
+    #[test]
+    fn free_run_used_when_audio_not_live() {
+        let (clock, _bus, stats) = attach_clock();
+        let tl = ProgramTimeline::new(1, Some(clock));
+        let t0 = Instant::now();
+        tl.record_audio(24_000, 180_000, 0, 8_000, t0);
+        stats.test_record_callback(24_000, 0, 24_000, t0);
+        let mapped = tl.now_pts(t0, true).unwrap();
+        assert!((mapped - 180_000).abs() <= 1);
+        // Muted: audio_live=false free-runs at 1x from the last mapped PTS.
+        let t1 = t0 + Duration::from_millis(100);
+        let free = tl.now_pts(t1, false).unwrap();
+        let expected = mapped + 9_000;
+        assert!((free - expected).abs() <= 2, "free={free} expected={expected}");
+    }
+
+    #[test]
+    fn video_free_run_anchor_after_timeout() {
+        let tl = ProgramTimeline::new(2, None);
+        let t0 = Instant::now();
+        tl.set_audio_expected(true);
+        let (generation, pts) = tl.video_pts(90_000, t0);
+        assert_eq!(generation, 1);
+        assert_eq!(pts, 90_000);
+        // Before the audio wait timeout there is no clock yet.
+        assert!(tl.now_pts(t0 + Duration::from_millis(100), false).is_none());
+        // After the timeout the video frame anchors a free-running clock.
+        let t1 = t0 + Duration::from_millis(700);
+        tl.video_pts(90_000 + 45_000, t1);
+        let now = tl.now_pts(t1 + VIDEO_START_DELAY, false).expect("anchored");
+        assert!((now - 135_000).abs() <= 5, "now={now}");
+    }
+
+    #[test]
+    fn drift_tracker_nudges_rate_when_lead_leaves_deadband() {
+        let tl = ProgramTimeline::new(1, None);
+        let t0 = Instant::now();
+        tl.record_audio(24_000, 90_000, 0, 1_024, t0);
+        // Content PTS maps to frame 32_000 while the bus has only reached
+        // 3_000: lead error +5_000 frames (~104 ms), outside the 100 ms band.
+        // Repeated arrival samples build the smoothed error; time must pass
+        // before the rate trim is allowed to move.
+        let mut now = t0;
+        for _ in 0..10 {
+            tl.note_audio_arrival(90_000 + 15_000, 3_000, now);
+            now += Duration::from_millis(100);
+        }
+        let before = tl.stats();
+        assert!(before.lead_frames > 4_800, "lead={}", before.lead_frames);
+        assert_eq!(before.rate_ppm, 0, "smoothed error still inside the band");
+        // Enough sustained samples bring the smoothed error outside the
+        // 100 ms deadband; then the trim starts moving.
+        for _ in 0..60 {
+            tl.note_audio_arrival(90_000 + 15_000, 3_000, now);
+            now += Duration::from_millis(100);
+        }
+        let after = tl.stats();
+        assert!(after.rate_ppm < 0, "rate_ppm={}", after.rate_ppm);
+        // Small errors inside the deadband leave the trim unchanged.
+        let ppm = after.rate_ppm;
+        let mut now2 = now + Duration::from_secs(2);
+        for _ in 0..40 {
+            tl.note_audio_arrival(90_000 + 15_000, 32_000 - 24_000 - 500, now2);
+            now2 += Duration::from_millis(100);
+        }
+        assert_eq!(tl.stats().rate_ppm, ppm);
+    }
+
+    #[test]
+    fn drift_correction_accumulates_against_first_anchor() {
+        let tl = ProgramTimeline::new(1, None);
+        let t0 = Instant::now();
+        tl.record_audio(24_000, 90_000, 0, 1_024, t0);
+        // Simulate content arriving slightly faster than the sound card
+        // consumes: the bus advances 48_000 frames/s while content PTS
+        // advances 48_009 frames/s (+187.5 ppm).  The tracker must trim the
+        // mapping rate and keep the lead bounded.
+        let mut now = t0;
+        let mut written = 0i64;
+        let mut target = 0i64;
+        for step in 1..=900i64 {
+            now += Duration::from_secs(1);
+            written += 48_000;
+            let pts = 90_000 + (90_000 + 16) * step; // +178 ppm content rate
+            let pts_raw = pts as u64;
+            target = tl.audio_target_frame(pts_raw, written as u64, now);
+            tl.record_audio(target.max(0) as u64, pts_raw, 0, 1_024, now);
+            tl.note_audio_arrival(pts_raw, written as u64, now);
+        }
+        let stats = tl.stats();
+        assert!(stats.rate_ppm < 0, "rate_ppm={}", stats.rate_ppm);
+        assert!(stats.rate_ppm >= -1_500);
+        let lead = target - (written + AUDIO_LEAD_FRAMES as i64);
+        assert!(
+            lead.abs() < 20_000,
+            "lead {lead} should stay bounded near the 0.5 s target"
+        );
+    }
+
+    #[test]
+    fn record_audio_handles_partial_overlap() {
+        let tl = ProgramTimeline::new(1, None);
+        let t0 = Instant::now();
+        tl.record_audio(1_000, 0, 0, 1_000, t0);
+        // A second chunk overlapping the last 100 frames is trimmed.
+        tl.record_audio(1_900, 1_000 * 15 / 8, 0, 500, t0);
+        let stats = tl.stats();
+        assert_eq!(stats.audio_frames_placed, 1_400);
+        assert_eq!(stats.audio_frames_trimmed, 100);
+    }
+
+    #[test]
+    fn video_stays_locked_to_audio_across_decode_stall() {
+        use crate::audio::MonitorBus;
+        use crate::multiscreen::TileFrame;
+
+        let (bus, _consumer) = MonitorBus::new(8_192);
+        let stats = bus.stats();
+        let clock = MonitorClock::new();
+        clock.attach(bus.clone());
+        let tl = ProgramTimeline::new(1, Some(clock));
+        tl.set_audio_expected(true);
+
+        let t0 = Instant::now();
+        let base_pts = 90_000u64;
+        let chunk_ticks = 1_800i64; // 960 samples at 48 kHz
+        let video_frame_ticks = 3_600i64; // 25 fps
+        let frame = TileFrame::new();
+        let generation = tl.generation();
+        let push_video = |n: i64, now: Instant| {
+            let raw = base_pts + n as u64 * video_frame_ticks as u64;
+            let (timeline_generation, pts) = tl.video_pts(raw, now);
+            assert_eq!(timeline_generation, generation);
+            frame.push_frame(timeline_generation, Some(pts), vec![n as u8; 4], 1, 1);
+        };
+        // Decode runs about 0.4 s ahead of presentation and the frame queue
+        // holds at most 64 frames (as in the real worker).
+        for n in 0..20 {
+            push_video(n, t0);
+        }
+        let mut next_video = 20i64;
+
+        let mut now = t0;
+        let mut consumed = 0u64;
+        let mut written = 0u64;
+        let mut last_texture = 0u64;
+        let mut displayed = 0usize;
+        let mut worst_residual = 0i64;
+        let step = Duration::from_millis(20);
+        for step_index in 0..600i64 {
+            now += step;
+            while next_video < 300 && next_video * 2 <= step_index + 20 {
+                push_video(next_video, now);
+                next_video += 1;
+            }
+            consumed += 960;
+            written += 960; // DSP heartbeat blocks at real-time rate
+            stats.test_record_callback(960, 0, consumed, now);
+            // Drop 300 ms of decoded audio mid-run (FEC/decode stall) while
+            // the timeline keeps pushing silence.
+            if !(200..215).contains(&step_index) {
+                let raw = base_pts + (step_index as u64) * chunk_ticks as u64;
+                let target = tl.audio_target_frame(raw, written - 960, now);
+                assert!(target >= 0);
+                // Chunks are placed at their PTS-mapped absolute frame; the
+                // first one anchors 0.5 s ahead.
+                tl.record_audio(target as u64, raw, 0, 960, now);
+            }
+            let now_pts = tl.now_pts(now, true).expect("audio clock live");
+            if frame.present_due(generation, Some(now_pts), DISPLAY_LEAD_TICKS)
+                && let Some((_rgba, _, _, texture)) = frame.take_if_newer(last_texture)
+            {
+                last_texture = texture;
+                displayed += 1;
+                let shown = frame.slot.lock().pts.expect("video pts");
+                let residual = shown - now_pts - DISPLAY_LEAD_TICKS;
+                // A displayed frame is the newest due one: at most the display
+                // lead early, at most one 40 ms video frame late.
+                assert!(
+                    residual <= 0 && residual >= -video_frame_ticks - 2,
+                    "step {step_index}: residual {residual} ticks (shown {shown}, audio {now_pts})"
+                );
+                worst_residual = worst_residual.max(residual.abs());
+            }
+        }
+        assert!(displayed > 210, "displayed only {displayed} frames");
+        assert!(
+            worst_residual <= video_frame_ticks + 2,
+            "worst residual {worst_residual}"
+        );
+    }
+}
