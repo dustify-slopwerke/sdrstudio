@@ -58,6 +58,7 @@ impl HackrfApi {
     fn load() -> Result<Self> {
         let lib = unsafe { Library::new("libhackrf.so.0") }
             .or_else(|_| unsafe { Library::new("libhackrf.so") })
+            .or_else(|_| unsafe { Library::new("libhackrf.dll") })
             .map_err(|e| anyhow!("libhackrf not found: {e}"))?;
         unsafe fn sym<T: Copy>(lib: &Library, name: &str) -> Result<T> {
             let s = unsafe { lib.get::<T>(name.as_bytes()) }

@@ -330,7 +330,7 @@ unsafe impl Sync for ApiFns {}
 impl ApiFns {
     fn load() -> Result<Self> {
         let mut last_err = None;
-        for name in ["libsdrplay_api.so.3", "libsdrplay_api.so"] {
+        for name in ["libsdrplay_api.so.3", "libsdrplay_api.so", "sdrplay_api.dll"] {
             // SAFETY: loading a system library; symbols are checked below.
             match unsafe { Library::new(name) } {
                 Ok(lib) => return unsafe { Self::from_library(lib) },

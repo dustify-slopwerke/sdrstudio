@@ -396,6 +396,7 @@ fn rsp_probe_decodes_wfm_stereo_and_rds_from_recording() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn rsp_probe_stops_cleanly_on_sigterm() {
     let iq = vec![Complex32::new(0.0, 0.0); (FS * 2.0) as usize];

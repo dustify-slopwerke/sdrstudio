@@ -87,6 +87,12 @@ and licensing details.
 
 - Linux with ALSA (`pkg-config` + ALSA headers) and a Wayland or X11 desktop
   with wgpu-compatible graphics.
+- Windows x86_64 builds are available as CI artifacts (experimental, compiled
+  but not hardware-tested): the GUI and headless tools build for the MSVC
+  target using CPAL/WASAPI audio. DVB video tiles are disabled unless FFmpeg
+  development libraries are discoverable via `pkg-config`; SDRplay API,
+  RTL-SDR and HackRF DLLs and codec libraries remain optional host installs.
+  Config/data fall back to `%APPDATA%`/`%LOCALAPPDATA%`.
 - Rust with edition 2024 support (Rust 1.85 or newer; tested on current
   stable).
 - Debian/Ubuntu build packages:

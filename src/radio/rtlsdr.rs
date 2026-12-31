@@ -40,6 +40,7 @@ impl RtlApi {
     fn load() -> Result<Self> {
         let lib = unsafe { Library::new("librtlsdr.so.0") }
             .or_else(|_| unsafe { Library::new("librtlsdr.so") })
+            .or_else(|_| unsafe { Library::new("librtlsdr.dll") })
             .map_err(|e| anyhow!("librtlsdr not found: {e}"))?;
         unsafe fn sym<T: Copy>(lib: &Library, name: &str) -> Result<T> {
             let s = unsafe { lib.get::<T>(name.as_bytes()) }

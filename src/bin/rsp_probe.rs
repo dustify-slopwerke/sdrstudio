@@ -22,6 +22,7 @@ use sdrstudio::radio::{self, BackendKind, RadioConfig};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn request_stop(_signal: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::Relaxed);
 }
@@ -164,6 +165,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     // Let SIGTERM/SIGINT stop the loop cleanly so IQ recordings, WAV output
     // and the final JSON/RDS summary are flushed.
+    #[cfg(unix)]
     unsafe {
         libc::signal(
             libc::SIGTERM,

@@ -26,3 +26,26 @@ jobs:
         run: cargo build --release --locked --all-targets
       - name: Test
         run: cargo test --release --locked
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows binaries
+        run: cargo build --release --locked --bins
+      - name: Package Windows binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/sdrstudio.exe, target/release/rsp-probe.exe dist/
+          Copy-Item LICENSE, README.md, THIRD_PARTY_NOTICES.md dist/
+          Compress-Archive -Path "dist/*" -DestinationPath "dist/sdrstudio-windows-x86_64.zip" -Force
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdrstudio-windows-x86_64
+          path: dist/sdrstudio-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 14

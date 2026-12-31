@@ -19,6 +19,7 @@ pub(crate) fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
 }
 
+#[cfg(unix)]
 extern "C" fn request_shutdown(_signal: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
 }
@@ -26,7 +27,9 @@ extern "C" fn request_shutdown(_signal: libc::c_int) {
 pub fn run() -> eframe::Result {
     // Treat SIGTERM/SIGINT as a window-close request so the SDR stream is
     // stopped cleanly (Uninit) and config/session state is saved instead of
-    // leaving the SDRplay service needing a restart.
+    // leaving the SDRplay service needing a restart.  Windows closes the
+    // window normally and has no SIGTERM equivalent.
+    #[cfg(unix)]
     unsafe {
         libc::signal(
             libc::SIGTERM,
