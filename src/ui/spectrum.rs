@@ -31,6 +31,9 @@ pub struct SpectrumInteraction {
     pub zoom: f32,
     /// Frequency that must stay under the pointer during a zoom.
     pub zoom_anchor_hz: Option<f64>,
+    /// Suggested waterfall texture width in physical pixels for the current
+    /// plot rect (set by `show`).
+    pub waterfall_texture_width: usize,
 }
 
 /// Which vertical edge of a channel passband is being resized.
@@ -134,6 +137,7 @@ pub fn show(ui: &mut egui::Ui, view: SpectrumView<'_>) -> SpectrumInteraction {
         channel_resize: None,
         zoom: 1.0,
         zoom_anchor_hz: None,
+        waterfall_texture_width: 0,
     };
     let full_width = ui.available_width();
     let width = full_width.max(200.0);
@@ -178,6 +182,11 @@ pub fn show(ui: &mut egui::Ui, view: SpectrumView<'_>) -> SpectrumInteraction {
         Pos2::new(inner.left(), spectrum_rect.bottom() + axis_h + 6.0),
         inner.max,
     );
+    let pixels_per_point = ui.ctx().pixels_per_point().max(1.0);
+    out.waterfall_texture_width = ((waterfall_rect.width().max(1.0) * pixels_per_point).floor()
+        as usize)
+        .saturating_sub(2)
+        .clamp(64, 8192);
 
     let center = view.center_hz;
     let tuner_center = view.tuner_center_hz;
@@ -327,15 +336,22 @@ pub fn show(ui: &mut egui::Ui, view: SpectrumView<'_>) -> SpectrumInteraction {
     // ---- spectrum trace -------------------------------------------------
     let bins = &view.snapshot.bins_db;
     if bins.len() > 2 {
-        let px = spectrum_rect.width().max(1.0) as usize;
+        let px = ((spectrum_rect.width().max(1.0) * pixels_per_point).ceil() as usize).max(1);
         let bin_hz = view.snapshot.bin_hz();
-        let mut points: Vec<Pos2> = Vec::with_capacity(px);
-        for i in 0..=px {
-            let hz = low + span * (i as f64 / px as f64);
-            let idx = ((hz - (bin_center - rate / 2.0)) / bin_hz).floor();
-            let idx = (idx.max(0.0) as usize).min(bins.len() - 1);
-            let db = bins[idx];
-            points.push(Pos2::new(spectrum_rect.left() + i as f32, y_of(db)));
+        let ranges = crate::dsp::column_bin_ranges(
+            bins.len(),
+            bin_center - rate / 2.0,
+            bin_hz,
+            low,
+            span,
+            px,
+        );
+        let trace = crate::dsp::aggregate_columns_max(bins, &ranges);
+        let mut points: Vec<Pos2> = Vec::with_capacity(trace.len());
+        for (i, &db) in trace.iter().enumerate() {
+            let x = spectrum_rect.left()
+                + (i as f32 + 0.5) * spectrum_rect.width() / trace.len().max(1) as f32;
+            points.push(Pos2::new(x, y_of(db)));
         }
         // Gradient fill below the trace.
         let mut mesh = egui::Mesh::default();
@@ -363,12 +379,12 @@ pub fn show(ui: &mut egui::Ui, view: SpectrumView<'_>) -> SpectrumInteraction {
         if let Some(peak) = view.peak_db
             && peak.len() == bins.len()
         {
-            let mut peak_points: Vec<Pos2> = Vec::with_capacity(px);
-            for i in 0..=px {
-                let hz = low + span * (i as f64 / px as f64);
-                let idx = ((hz - (bin_center - rate / 2.0)) / bin_hz).floor();
-                let idx = (idx.max(0.0) as usize).min(peak.len() - 1);
-                peak_points.push(Pos2::new(spectrum_rect.left() + i as f32, y_of(peak[idx])));
+            let peak_agg = crate::dsp::aggregate_columns_max(peak, &ranges);
+            let mut peak_points: Vec<Pos2> = Vec::with_capacity(peak_agg.len());
+            for (i, &db) in peak_agg.iter().enumerate() {
+                let x = spectrum_rect.left()
+                    + (i as f32 + 0.5) * spectrum_rect.width() / peak_agg.len().max(1) as f32;
+                peak_points.push(Pos2::new(x, y_of(db)));
             }
             painter.add(Shape::line(
                 peak_points,
@@ -1141,25 +1157,135 @@ pub fn waterfall_view_image(
     let store_width = store.width.max(1);
     let band_low = band_center_hz - band_rate_hz / 2.0;
     let view_low = view_center_hz - view_span_hz / 2.0;
-    let columns: Vec<Option<usize>> = (0..width)
-        .map(|x| {
-            let hz = view_low + view_span_hz * (x as f64 + 0.5) / width as f64;
-            let src = ((hz - band_low) / band_rate_hz * store_width as f64).floor();
-            (src >= 0.0 && src < store_width as f64).then_some(src as usize)
-        })
-        .collect();
+    let ranges = crate::dsp::column_bin_ranges(
+        store_width,
+        band_low,
+        band_rate_hz / store_width as f64,
+        view_low,
+        view_span_hz,
+        width,
+    );
     // Newest row at the top: as time advances, history flows downward.
     for (i, row) in store.rows.iter().rev().take(rows).enumerate() {
+        let pooled = crate::dsp::pool_row_bytes(row, &ranges);
         let base = i * width;
-        for (x, src) in columns.iter().enumerate() {
-            let Some(src) = *src else { continue };
-            let db = row.get(src).copied().unwrap_or(0) as f32 * 0.470_588 - 120.0;
+        for (x, &byte) in pooled.iter().enumerate() {
+            let db = byte as f32 * 0.470_588 - 120.0;
             let t = ((db - floor_db) / span).clamp(0.0, 1.0);
             let [r, g, b] = lut[(t * 255.0) as usize];
             pixels[base + x] = Color32::from_rgb(r, g, b);
         }
     }
     egui::ColorImage::new([width, height], pixels)
+}
+
+/// Incremental, viewport-resolution waterfall cache.
+///
+/// Full-resolution FFT rows can be 16k–64k bins wide.  Re-pooling the entire
+/// history on every 35 Hz update would be wasteful, so this cache keeps
+/// max-pooled display rows for the current view and appends only rows added
+/// since the previous update.  View/width changes rebuild it from the store.
+#[derive(Default)]
+pub struct WaterfallViewCache {
+    view_key: Option<(usize, usize, f64, f64, f64, f64, usize)>,
+    width: usize,
+    height: usize,
+    ranges: Vec<(usize, usize)>,
+    pooled: std::collections::VecDeque<Vec<u8>>,
+    last_row_id: Option<u64>,
+}
+
+impl WaterfallViewCache {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Refresh the pooled row cache for the current view.
+    pub fn sync(
+        &mut self,
+        store: &crate::dsp::WaterfallStore,
+        width: usize,
+        height: usize,
+        band_center_hz: f64,
+        band_rate_hz: f64,
+        view_center_hz: f64,
+        view_span_hz: f64,
+    ) {
+        let width = width.max(1);
+        let height = height.max(1);
+        let store_width = store.width.max(1);
+        let key = (
+            width,
+            height,
+            band_center_hz,
+            band_rate_hz,
+            view_center_hz,
+            view_span_hz,
+            store_width,
+        );
+        if self.view_key != Some(key) {
+            self.view_key = Some(key);
+            self.width = width;
+            self.height = height;
+            let band_low = band_center_hz - band_rate_hz / 2.0;
+            let view_low = view_center_hz - view_span_hz / 2.0;
+            self.ranges = crate::dsp::column_bin_ranges(
+                store_width,
+                band_low,
+                band_rate_hz / store_width as f64,
+                view_low,
+                view_span_hz,
+                width,
+            );
+            self.pooled.clear();
+            self.last_row_id = None;
+        }
+        if store.rows.is_empty() || store.row_ids.is_empty() {
+            self.pooled.clear();
+            self.last_row_id = None;
+            return;
+        }
+        let last_idx = self
+            .last_row_id
+            .and_then(|id| store.row_ids.iter().position(|&row_id| row_id == id));
+        if let Some(idx) = last_idx {
+            for (row, &id) in store.rows.iter().zip(store.row_ids.iter()).skip(idx + 1) {
+                self.pooled
+                    .push_front(crate::dsp::pool_row_bytes(row, &self.ranges));
+                self.last_row_id = Some(id);
+            }
+            while self.pooled.len() > self.height {
+                self.pooled.pop_back();
+            }
+        } else {
+            self.pooled.clear();
+            for row in store.rows.iter().rev().take(self.height) {
+                self.pooled
+                    .push_back(crate::dsp::pool_row_bytes(row, &self.ranges));
+            }
+            self.last_row_id = store.row_ids.back().copied();
+        }
+    }
+
+    /// Colorize the cached rows (newest at the top).
+    pub fn image(&self, colormap: Colormap, floor_db: f32, ceiling_db: f32) -> egui::ColorImage {
+        let width = self.width.max(1);
+        let height = self.height.max(1);
+        let background = Color32::from_rgb(0x05, 0x08, 0x0B);
+        let mut pixels = vec![background; width * height];
+        let lut = colormap.lut();
+        let span = (ceiling_db - floor_db).max(1.0);
+        for (i, row) in self.pooled.iter().take(height).enumerate() {
+            let base = i * width;
+            for x in 0..width.min(row.len()) {
+                let db = row[x] as f32 * 0.470_588 - 120.0;
+                let t = ((db - floor_db) / span).clamp(0.0, 1.0);
+                let [r, g, b] = lut[(t * 255.0) as usize];
+                pixels[base + x] = Color32::from_rgb(r, g, b);
+            }
+        }
+        egui::ColorImage::new([width, height], pixels)
+    }
 }
 
 /// Build a full waterfall texture image (newest row at the bottom).
@@ -1237,21 +1363,17 @@ pub fn render_png(
         }
     }
 
-    // Spectrum trace.
+    // Spectrum trace (peak-preserving column aggregation).
     let steps = plot_w.round().max(2.0) as usize;
+    let bin_count = snapshot.bins_db.len();
+    let bin_hz = snapshot.bin_hz();
+    let bin_low = snapshot.center_hz - snapshot.sample_rate / 2.0;
+    let ranges = crate::dsp::column_bin_ranges(bin_count, bin_low, bin_hz, low, span, steps);
+    let trace = crate::dsp::aggregate_columns_max(&snapshot.bins_db, &ranges);
     let mut previous: Option<(i32, i32)> = None;
-    for i in 0..=steps {
-        let t = i as f64 / steps as f64;
-        let hz = low + t * span;
-        let bin = snapshot.index_of(hz);
-        let db = if snapshot.bins_db.is_empty() || !bin.is_finite() {
-            -130.0
-        } else {
-            let last = snapshot.bins_db.len() - 1;
-            snapshot.bins_db[(bin.round() as i64).clamp(0, last as i64) as usize]
-        };
+    for (i, &db) in trace.iter().enumerate() {
         let y = (bottom - ((db + 120.0) / 120.0).clamp(0.0, 1.0) * plot_h).round() as i32;
-        let x = (left + plot_w * i as f32 / steps as f32).round() as i32;
+        let x = (left + plot_w * (i as f32 + 0.5) / steps as f32).round() as i32;
         if let Some((px, py)) = previous {
             let n = (x - px).abs().max((y - py).abs()).max(1);
             for s in 0..=n {
@@ -1269,19 +1391,11 @@ pub fn render_png(
     if let Some(peak) = peak_db
         && peak.len() == snapshot.bins_db.len()
     {
+        let peak_agg = crate::dsp::aggregate_columns_max(peak, &ranges);
         let mut previous: Option<(i32, i32)> = None;
-        for i in 0..=steps {
-            let t = i as f64 / steps as f64;
-            let hz = low + t * span;
-            let bin = snapshot.index_of(hz);
-            let db = if peak.is_empty() || !bin.is_finite() {
-                -130.0
-            } else {
-                let last = peak.len() - 1;
-                peak[(bin.round() as i64).clamp(0, last as i64) as usize]
-            };
+        for (i, &db) in peak_agg.iter().enumerate() {
             let y = (bottom - ((db + 120.0) / 120.0).clamp(0.0, 1.0) * plot_h).round() as i32;
-            let x = (left + plot_w * i as f32 / steps as f32).round() as i32;
+            let x = (left + plot_w * (i as f32 + 0.5) / steps as f32).round() as i32;
             if let Some((px, py)) = previous {
                 let n = (x - px).abs().max((y - py).abs()).max(1);
                 for s in 0..=n {
@@ -1383,6 +1497,8 @@ mod tests {
             bins_db: (0..64)
                 .map(|i| -100.0 + (i as f32 * 0.7).sin() * 25.0)
                 .collect(),
+            peak_bins_db: Vec::new(),
+            peak_reset: 0,
             fft_size: 64,
             center_hz: 144_800_000.0,
             sample_rate: 64_000.0,
@@ -1483,8 +1599,133 @@ mod tests {
         let bright: Vec<usize> = (0..64).filter(|&x| pixels[x] != quiet).collect();
         assert_eq!(
             bright,
-            vec![32, 33, 34, 35, 36, 37],
+            vec![32, 33, 34, 35, 36, 37, 38],
             "one ~9.8 kHz column maps to a narrow run, not the whole view"
+        );
+    }
+
+    #[test]
+    fn waterfall_view_cache_tracks_store_and_matches_full_render() {
+        let bin_count = 16_384usize;
+        let capacity = 4usize;
+        let width = 800usize;
+        let band_center = 145_000_000.0f64;
+        let band_rate = 4_000_000.0f64;
+        let mut store = crate::dsp::WaterfallStore::new(bin_count, capacity);
+        let mut cache = WaterfallViewCache::default();
+        let check = |cache: &WaterfallViewCache,
+                     store: &crate::dsp::WaterfallStore,
+                     view_center: f64,
+                     view_span: f64| {
+            let expected = waterfall_view_image(
+                store,
+                Colormap::Inferno,
+                -100.0,
+                -50.0,
+                width,
+                band_center,
+                band_rate,
+                view_center,
+                view_span,
+            );
+            let got = cache.image(Colormap::Inferno, -100.0, -50.0);
+            assert_eq!(got.pixels(), expected.pixels());
+        };
+        let push_spur = |store: &mut crate::dsp::WaterfallStore, bin: usize| {
+            let mut row = vec![0u8; bin_count];
+            row[bin] = 255;
+            store.push_row(row);
+        };
+        push_spur(&mut store, 1234);
+        cache.sync(
+            &store,
+            width,
+            capacity,
+            band_center,
+            band_rate,
+            band_center,
+            band_rate,
+        );
+        check(&cache, &store, band_center, band_rate);
+        let background = Color32::from_rgb(0x05, 0x08, 0x0B);
+        assert!(
+            cache.image(Colormap::Inferno, -100.0, -50.0)
+                .pixels()
+                .iter()
+                .any(|&p| p != background),
+            "single narrow spur vanished in viewport cache"
+        );
+        // Incremental append path.
+        push_spur(&mut store, 9000);
+        cache.sync(
+            &store,
+            width,
+            capacity,
+            band_center,
+            band_rate,
+            band_center,
+            band_rate,
+        );
+        check(&cache, &store, band_center, band_rate);
+        // Eviction past capacity and rebuild after view change.
+        for bin in [100, 20_000 % bin_count, 55] {
+            push_spur(&mut store, bin);
+            cache.sync(
+                &store,
+                width,
+                capacity,
+                band_center,
+                band_rate,
+                band_center,
+                band_rate,
+            );
+        }
+        check(&cache, &store, band_center, band_rate);
+        cache.sync(
+            &store,
+            width,
+            capacity,
+            band_center,
+            band_rate,
+            band_center + 100_000.0,
+            200_000.0,
+        );
+        check(&cache, &store, band_center + 100_000.0, 200_000.0);
+    }
+
+    #[test]
+    fn render_png_keeps_narrow_spur_at_16k_bins() {
+        let n = 16_384usize;
+        let mut bins_db = vec![-110.0f32; n];
+        bins_db[7777] = -25.0;
+        let snapshot = SpectrumSnapshot {
+            bins_db,
+            peak_bins_db: Vec::new(),
+            peak_reset: 0,
+            fft_size: n,
+            center_hz: 145_000_000.0,
+            sample_rate: 4_000_000.0,
+            generation: 1,
+            fft_us: 10.0,
+        };
+        let channel = SpectrumChannel {
+            id: 1,
+            mode: "FT8",
+            offset_hz: 0.0,
+            bw_hz: 12_500.0,
+            ssb: None,
+            color: Color32::from_rgb(0x4C, 0xC9, 0xF0),
+            active: true,
+        };
+        let bytes = render_png(&snapshot, &[channel], 4_000_000.0, None).expect("render PNG");
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().expect("PNG info");
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("PNG frame");
+        let rgb = &buf[..info.buffer_size()];
+        assert!(
+            rgb.chunks_exact(3).any(|p| p == [0x5C, 0xE0, 0x8A]),
+            "narrow spur was dropped by PNG trace resampling"
         );
     }
 }
@@ -1498,7 +1739,7 @@ pub fn render_waterfall_png(
     ceiling_db: f32,
 ) -> Result<Vec<u8>, String> {
     let src_width = store.width.max(1);
-    // Full-band rows hold one column per FFT bin (up to 32768), which would
+    // Full-band rows hold one column per FFT bin (up to 65536), which would
     // make an unwieldy PNG; keep the strongest bin of each output column.
     let width = src_width.min(2048) as u32;
     let height = store.capacity.max(1) as u32;

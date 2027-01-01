@@ -109,8 +109,8 @@ pub struct DspConfig {
     /// UI-requested hardware centre frequency, used together with each
     /// channel's offset to track the channel's absolute tuning frequency.
     pub center_hz: f64,
-    /// Exponential smoothing coefficient for the spectrum trace (0..1;
-    /// larger is smoother/slower).
+    /// EMA weight of the newest FFT frame for the smoothed scope trace
+    /// (0..1): lower is smoother/slower, higher is faster/noisier.
     pub spectrum_smoothing: f32,
 }
 
@@ -357,6 +357,8 @@ struct Engine {
     local_noise_cache: Vec<(u32, u64, Option<f32>)>,
     spectrum_center_hz: f64,
     spectrum_rate: f64,
+    /// Last `SpectrumSnapshot::peak_reset` value observed by the engine.
+    peak_reset_seen: u64,
     /// Per-block stereo mix of every monitored channel, pushed to the sound
     /// card once after all channels have been processed.
     monitor_mix_left: Vec<f32>,
@@ -462,6 +464,7 @@ impl Engine {
             local_noise_cache: Vec::new(),
             spectrum_center_hz: 0.0,
             spectrum_rate: 0.0,
+            peak_reset_seen: 0,
             monitor_mix_left: Vec::with_capacity(8_192),
             monitor_mix_right: Vec::with_capacity(8_192),
             voice_resampler: CubicResampler::new(8_000.0, AUDIO_RATE),
@@ -508,7 +511,7 @@ impl Engine {
 
         // ---- spectrum + waterfall -------------------------------------
         if self.fft_size != cfg.fft_size || (self.fft_rate - rate).abs() > 1.0 {
-            self.fft_size = cfg.fft_size.clamp(256, 32768).next_power_of_two();
+            self.fft_size = cfg.fft_size.clamp(256, 65536).next_power_of_two();
             self.fft_rate = rate;
             self.fft = Some(SpectrumAnalyzer::new(self.fft_size));
             self.hann = hann_window(self.fft_size);
@@ -522,12 +525,14 @@ impl Engine {
             let start = self.pending.len().saturating_sub(self.fft_size);
             let window = &self.pending[start..];
             let fft_start = Instant::now();
-            let levels = self.fft.as_mut().expect("spectrum analyser").analyse(
+            let frame = self.fft.as_mut().expect("spectrum analyser").analyse(
                 window,
                 &self.hann,
                 rate,
                 cfg.spectrum_smoothing,
             );
+            let levels = frame.smoothed_db;
+            let raw_levels = frame.raw_db;
             self.spectrum_power = self
                 .fft
                 .as_ref()
@@ -539,8 +544,21 @@ impl Engine {
             let fft_us = fft_start.elapsed().as_secs_f64() * 1e6;
             {
                 let mut snap = spectrum.lock();
+                let geometry_changed = snap.fft_size != self.fft_size
+                    || snap.bins_db.len() != levels.len()
+                    || (snap.center_hz - center_hz).abs() > 1.0
+                    || (snap.sample_rate - rate).abs() > 1.0;
+                if geometry_changed
+                    || snap.peak_reset != self.peak_reset_seen
+                    || snap.peak_bins_db.len() != levels.len()
+                {
+                    snap.peak_bins_db.clear();
+                    snap.peak_bins_db.resize(levels.len(), -160.0);
+                    self.peak_reset_seen = snap.peak_reset;
+                }
+                accumulate_peak_bins(&mut snap.peak_bins_db, &raw_levels);
                 snap.generation = snap.generation.wrapping_add(1);
-                snap.bins_db = levels.clone();
+                snap.bins_db = levels;
                 snap.fft_size = self.fft_size;
                 snap.center_hz = center_hz;
                 snap.sample_rate = rate;
@@ -550,10 +568,12 @@ impl Engine {
                 let mut store = self.waterfall.lock();
                 // Keep one column per FFT bin so the zoomed waterfall can be
                 // resampled at the same resolution as the spectrum trace.
-                store.set_width(levels.len().max(1));
+                // Waterfall rows use raw (unsmoothed) bins so brief spikes and
+                // narrow traces are not attenuated by the trace smoothing.
+                store.set_width(raw_levels.len().max(1));
                 store.width
             };
-            let row = waterfall_row(&levels, width);
+            let row = waterfall_row(&raw_levels, width);
             self.waterfall.lock().push_row(row);
             self.pending.clear();
         }
@@ -1490,6 +1510,12 @@ impl MetricsEma {
     }
 }
 
+/// One FFT frame: smoothed trace bins and raw instantaneous bins.
+struct SpectrumFrame {
+    smoothed_db: Vec<f32>,
+    raw_db: Vec<f32>,
+}
+
 struct SpectrumAnalyzer {
     fft: Arc<dyn rustfft::Fft<f32>>,
     size: usize,
@@ -1518,14 +1544,14 @@ impl SpectrumAnalyzer {
         }
     }
 
-    /// Returns FFT-shifted dBFS bins (smoothed) for the spectrum trace.
+    /// Returns FFT-shifted raw and smoothed dBFS bins for the current frame.
     fn analyse(
         &mut self,
         iq: &[Complex32],
         window: &[f32],
         _rate: f64,
         smoothing: f32,
-    ) -> Vec<f32> {
+    ) -> SpectrumFrame {
         let n = self.size.min(iq.len());
         for i in 0..n {
             self.scratch[i] = Complex::new(iq[i].re * window[i], iq[i].im * window[i]);
@@ -1548,23 +1574,29 @@ impl SpectrumAnalyzer {
             self.last_linear.resize(n, 0.0);
             self.primed = false;
         }
-        let mut bins = Vec::with_capacity(n);
+        let mut smoothed_db = Vec::with_capacity(n);
+        let mut raw_db = Vec::with_capacity(n);
         let half = n / 2;
         let alpha = smoothing.clamp(0.01, 1.0);
         for i in 0..n {
             let src = (i + half) % n;
             let p = self.power[src];
             self.last_linear[i] = p;
+            let raw = (10.0 * p.max(1e-20).log10()).clamp(-160.0, 20.0);
+            raw_db.push(raw);
             if self.primed {
                 self.average[i] += alpha * (p - self.average[i]);
             } else {
                 self.average[i] = p;
             }
             let db = 10.0 * (self.average[i].max(1e-20)).log10();
-            bins.push(db.clamp(-160.0, 20.0));
+            smoothed_db.push(db.clamp(-160.0, 20.0));
         }
         self.primed = true;
-        bins
+        SpectrumFrame {
+            smoothed_db,
+            raw_db,
+        }
     }
 }
 
@@ -1583,6 +1615,14 @@ fn signed_bin(k: usize, n: usize) -> isize {
         k as isize
     } else {
         k as isize - n as isize
+    }
+}
+
+fn accumulate_peak_bins(peaks: &mut [f32], raw: &[f32]) {
+    for (peak, &db) in peaks.iter_mut().zip(raw) {
+        if db > *peak {
+            *peak = db;
+        }
     }
 }
 
@@ -2780,8 +2820,12 @@ mod tests {
                 Complex32::new(phase.cos(), phase.sin())
             })
             .collect();
-        let bins = analyzer.analyse(&iq, &window, rate, 1.0);
-        let peak = bins.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let frame = analyzer.analyse(&iq, &window, rate, 1.0);
+        let peak = frame
+            .smoothed_db
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
         assert!(
             peak.abs() < 0.5,
             "full-scale complex tone should read ~0 dBFS, got {peak:.2}"
@@ -2793,6 +2837,44 @@ mod tests {
             "Hann noise power scale {}",
             plan.bin_power_scale
         );
+    }
+
+    #[test]
+    fn spectrum_analyzer_separates_raw_and_smoothed_bins() {
+        let n = 1024usize;
+        let rate = 48_000.0;
+        let mut analyzer = SpectrumAnalyzer::new(n);
+        let window = hann_window(n);
+        let tone: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let phase = 2.0 * std::f32::consts::PI * 3_000.0 * i as f32 / rate as f32;
+                Complex32::new(phase.cos(), phase.sin())
+            })
+            .collect();
+        let first = analyzer.analyse(&tone, &window, rate, 0.30);
+        let peak_bin = first
+            .raw_db
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(first.raw_db[peak_bin] > -1.0, "tone missing from raw frame");
+        assert!(first.smoothed_db[peak_bin] > -1.0);
+        // A silent frame must drop the raw bin immediately while the 0.30 EMA
+        // trace still remembers the previous frame's power.
+        let silent = vec![Complex32::new(0.0, 0.0); n];
+        let second = analyzer.analyse(&silent, &window, rate, 0.30);
+        assert!(second.raw_db[peak_bin] < -100.0);
+        assert!(
+            second.smoothed_db[peak_bin] > -10.0,
+            "smoothed {}",
+            second.smoothed_db[peak_bin]
+        );
+        let mut peaks = vec![-160.0f32; n];
+        accumulate_peak_bins(&mut peaks, &first.raw_db);
+        accumulate_peak_bins(&mut peaks, &second.raw_db);
+        assert!(peaks[peak_bin] > -1.0, "peak hold lost transient tone");
     }
 
     /// A 4 MS/s WFM channel with realistic noise must report ~75-100 kHz

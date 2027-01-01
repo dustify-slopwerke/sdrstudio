@@ -6,7 +6,7 @@ quick start.
 
 ## Feature detail
 
-- Live spectrum and waterfall with direct manipulation (FFT size 1024–16384,
+- Live spectrum and waterfall with direct manipulation (FFT size 1024–65536,
   spectrum smoothing, peak hold and waterfall rows/s are adjustable live in
   Settings and persisted):
   - click to move the active VFO,

@@ -96,10 +96,6 @@ fn pskreporter_report(packet: &DecodedPacket, playback: bool) -> Option<Receptio
 /// at the configured `rows_per_second` pace.
 const DIAG_WATERFALL_WIDTH: usize = 2048;
 const DIAG_WATERFALL_ROWS: usize = 512;
-/// On-screen main waterfall texture width.  Rows keep the full FFT width; this
-/// is the resampled viewport texture uploaded to the GPU.
-const WATERFALL_TEX_WIDTH: usize = 2048;
-
 /// Hi-res waterfall scoped to the active channel's filter envelope.
 struct EnvelopeWaterfall {
     channel_id: u32,
@@ -757,12 +753,6 @@ pub struct StudioApp {
     view_offset_hz: f64,
     /// Draw a per-bin maximum spectrum envelope.
     peak_hold: bool,
-    spectrum_peak: Vec<f32>,
-    /// Centre/rate the peak envelope was accumulated at; a retune or rate
-    /// change invalidates the old bins.
-    peak_center_hz: f64,
-    peak_rate_hz: f64,
-    peak_generation: u64,
     paused: bool,
     /// Freeze the packet table while ingestion/decoding continues.
     feed_paused: bool,
@@ -772,9 +762,13 @@ pub struct StudioApp {
     waterfall_gen: u64,
     waterfall_colormap: Colormap,
     waterfall_tick: Instant,
-    /// (view centre, view span, snapshot centre, snapshot rate) the waterfall
-    /// texture was last built for; a zoom/pan must rebuild it.
-    waterfall_view: Option<(f64, f64, f64, f64)>,
+    /// (view centre, view span, snapshot centre, snapshot rate, texture width)
+    /// the waterfall texture was last built for; a zoom/pan/resize rebuilds it.
+    waterfall_view: Option<(f64, f64, f64, f64, usize)>,
+    /// Incremental viewport-resolution waterfall row cache.
+    waterfall_cache: spectrum::WaterfallViewCache,
+    /// Waterfall texture width in physical pixels, updated from the plot rect.
+    waterfall_px_width: usize,
     diag_envelope_waterfall: Option<EnvelopeWaterfall>,
     /// Cached texture for the selected SSTV packet (keyed by packet id).
     sstv_packet_tex: Option<(u64, egui::TextureHandle)>,
@@ -1278,6 +1272,8 @@ impl StudioApp {
             waterfall_colormap: colormap,
             waterfall_tick: Instant::now(),
             waterfall_view: None,
+            waterfall_cache: spectrum::WaterfallViewCache::default(),
+            waterfall_px_width: 2048,
             diag_envelope_waterfall: None,
             sstv_packet_tex: None,
             sstv_live_tex: None,
@@ -1290,10 +1286,6 @@ impl StudioApp {
                 .as_ref()
                 .map(|saved| saved.peak_hold)
                 .unwrap_or(false),
-            spectrum_peak: Vec::new(),
-            peak_center_hz: 0.0,
-            peak_rate_hz: 0.0,
-            peak_generation: u64::MAX,
             scanning: false,
             scan_dwell_s: persisted
                 .as_ref()
@@ -1615,6 +1607,7 @@ impl StudioApp {
         self.waterfall_tex = None;
         self.waterfall_gen = 0;
         self.waterfall_view = None;
+        self.waterfall_cache.reset();
         self.diag_envelope_waterfall = None;
         // Keep the decoded-packet history and station list across radio
         // restarts (sample-rate changes, device switches, STOP/START).  The
@@ -1813,10 +1806,7 @@ impl StudioApp {
 
     fn stop_radio(&mut self) {
         self.scanning = false;
-        self.spectrum_peak.clear();
-        self.peak_center_hz = 0.0;
-        self.peak_rate_hz = 0.0;
-        self.peak_generation = u64::MAX;
+        self.clear_spectrum_peak();
         // Stop the source and DSP first so buffered IQ and demodulated audio
         // still reach the running decoder threads; stopping the decoders
         // afterwards flushes their final partial batch window.
@@ -3536,7 +3526,7 @@ impl StudioApp {
             return;
         }
         let peak = if self.peak_hold {
-            Some(self.spectrum_peak.as_slice())
+            Some(snapshot.peak_bins_db.as_slice())
         } else {
             None
         };
@@ -5173,55 +5163,17 @@ impl StudioApp {
     }
 
     fn clear_spectrum_peak(&mut self) {
-        self.spectrum_peak.clear();
-        self.peak_center_hz = 0.0;
-        self.peak_rate_hz = 0.0;
-        self.peak_generation = u64::MAX;
+        if let Some(dsp) = &self.dsp {
+            let mut snap = dsp.spectrum.lock();
+            snap.peak_reset = snap.peak_reset.wrapping_add(1);
+            snap.peak_bins_db.clear();
+        }
     }
 
-    fn update_peak_hold(&mut self) {
-        if !self.peak_hold {
-            if !self.spectrum_peak.is_empty() {
-                self.spectrum_peak.clear();
-            }
-            self.peak_center_hz = 0.0;
-            self.peak_rate_hz = 0.0;
-            self.peak_generation = u64::MAX;
-            return;
-        }
-        let Some(dsp) = &self.dsp else {
-            return;
-        };
-        let (bins, center_hz, rate_hz, generation) = {
-            let snap = dsp.spectrum.lock();
-            (
-                snap.bins_db.clone(),
-                snap.center_hz,
-                snap.sample_rate,
-                snap.generation,
-            )
-        };
-        if generation == self.peak_generation && self.spectrum_peak.len() == bins.len() {
-            return;
-        }
-        self.peak_generation = generation;
-        if peak_trace_invalid(
-            self.spectrum_peak.len(),
-            bins.len(),
-            self.peak_center_hz,
-            center_hz,
-            self.peak_rate_hz,
-            rate_hz,
-        ) {
-            self.spectrum_peak = vec![-160.0; bins.len()];
-            self.peak_center_hz = center_hz;
-            self.peak_rate_hz = rate_hz;
-        }
-        for (peak, &db) in self.spectrum_peak.iter_mut().zip(&bins) {
-            if db > *peak {
-                *peak = db;
-            }
-        }
+    fn has_spectrum_peak(&self) -> bool {
+        self.dsp
+            .as_ref()
+            .is_some_and(|dsp| !dsp.spectrum.lock().peak_bins_db.is_empty())
     }
 
     fn update_waterfall(&mut self, ctx: &egui::Context) {
@@ -5238,7 +5190,8 @@ impl StudioApp {
         let offset_limit = ((rate - span) / 2.0).max(0.0);
         let view_offset = self.view_offset_hz.clamp(-offset_limit, offset_limit);
         let view_center = self.radio_cfg.center_hz + view_offset;
-        let view_key = (view_center, span, band_center, rate);
+        let width = self.waterfall_px_width.max(64);
+        let view_key = (view_center, span, band_center, rate, width);
         let view_changed = self.waterfall_view != Some(view_key);
         if self.paused && !view_changed {
             return;
@@ -5250,8 +5203,8 @@ impl StudioApp {
         {
             return;
         }
-        // Rebuilding a 2048x512 texture at 35 rows/s is cheap enough and keeps
-        // colour-map and width changes trivial.
+        // Rebuilding the viewport texture at 35 rows/s is cheap with the
+        // incremental row cache; it also keeps colour-map/width changes easy.
         if self.waterfall_tick.elapsed() < Duration::from_millis(20) {
             return;
         }
@@ -5262,22 +5215,25 @@ impl StudioApp {
             let snap = dsp.spectrum.lock();
             snap.bins_db.clone()
         };
-        bins.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median = bins.get(bins.len() / 2).copied().unwrap_or(-90.0);
+        let mid = bins.len() / 2;
+        if !bins.is_empty() {
+            bins.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        }
+        let median = bins.get(mid).copied().unwrap_or(-90.0);
         let floor = (median + 2.0).clamp(-140.0, -20.0);
         let image = {
             let store = dsp.waterfall.lock();
-            spectrum::waterfall_view_image(
+            self.waterfall_cache.sync(
                 &store,
-                self.colormap,
-                floor,
-                floor + 40.0,
-                WATERFALL_TEX_WIDTH,
+                width,
+                store.capacity,
                 band_center,
                 rate,
                 view_center,
                 span,
-            )
+            );
+            self.waterfall_cache
+                .image(self.colormap, floor, floor + 40.0)
         };
         self.waterfall_gen = generation;
         self.waterfall_colormap = self.colormap;
@@ -5285,7 +5241,7 @@ impl StudioApp {
         self.waterfall_tick = Instant::now();
         let options = egui::TextureOptions {
             magnification: egui::TextureFilter::Nearest,
-            minification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Nearest,
             ..Default::default()
         };
         match self.waterfall_tex.as_mut() {
@@ -5391,7 +5347,6 @@ impl eframe::App for StudioApp {
             save_rds_log(&self.rds_log);
             self.last_save = Instant::now();
         }
-        self.update_peak_hold();
         self.update_waterfall(&ctx);
 
         self.top_bar(ui);
@@ -6111,15 +6066,15 @@ impl StudioApp {
                     presets_menu_response.on_hover_text(preset_button_hover);
                     if ui
                         .checkbox(&mut self.peak_hold, RichText::new("Peak hold").size(10.5))
-                        .on_hover_text("Draw the maximum level seen in each FFT bin")
+                        .on_hover_text("Draw the maximum level seen in each raw FFT bin since reset")
                         .changed()
-                        && !self.peak_hold
                     {
+                        // Start a fresh hold window whether enabling or disabling.
                         self.clear_spectrum_peak();
                     }
                     if toolbar_button_enabled(
                         ui,
-                        !self.spectrum_peak.is_empty(),
+                        self.has_spectrum_peak(),
                         "Reset peak",
                     )
                     .on_hover_text("Clear the held peak trace")
@@ -8853,12 +8808,15 @@ impl StudioApp {
                             paused: self.paused,
                             height,
                             peak_db: if self.peak_hold {
-                                Some(self.spectrum_peak.as_slice())
+                                Some(snapshot.peak_bins_db.as_slice())
                             } else {
                                 None
                             },
                         },
                     );
+                    if interaction.waterfall_texture_width >= 64 {
+                        self.waterfall_px_width = interaction.waterfall_texture_width;
+                    }
                     if let Some(f) = interaction.clicked_freq {
                         // Clicking a channel marker selects it; clicking
                         // elsewhere (or on the active marker) moves the VFO.
@@ -13111,7 +13069,7 @@ impl StudioApp {
                 .selected_text(format!("{fft_size} bins"))
                 .width(110.0)
                 .show_ui(ui, |ui| {
-                    for size in [1024usize, 2048, 4096, 8192, 16384] {
+                    for size in [1024usize, 2048, 4096, 8192, 16384, 32768, 65536] {
                         if ui
                             .selectable_label(fft_size == size, format!("{size} bins"))
                             .clicked()
@@ -13136,7 +13094,7 @@ impl StudioApp {
         let mut smoothing = self.dsp_cfg.spectrum_smoothing;
         if ui
             .add(egui::Slider::new(&mut smoothing, 0.05..=0.95).text("Spectrum smoothing"))
-            .on_hover_text("Exponential averaging of the spectrum trace (higher is smoother)")
+            .on_hover_text("Exponential averaging of the spectrum trace (lower is smoother; 0.05 heavy, 0.95 nearly raw)")
             .changed()
         {
             self.dsp_cfg.spectrum_smoothing = smoothing.clamp(0.05, 0.95);
@@ -15928,21 +15886,6 @@ fn channel_bandwidth_bounds_hz(mode: DecodeMode) -> (f64, f64) {
     } else {
         (5_000.0, 50_000.0)
     }
-}
-
-/// True when a stored peak-hold envelope no longer matches the current FFT
-/// geometry (bin count, hardware centre or sample rate).
-fn peak_trace_invalid(
-    peak_len: usize,
-    bins_len: usize,
-    peak_center_hz: f64,
-    center_hz: f64,
-    peak_rate_hz: f64,
-    rate_hz: f64,
-) -> bool {
-    peak_len != bins_len
-        || (peak_center_hz - center_hz).abs() > 1.0
-        || (peak_rate_hz - rate_hz).abs() > 1.0
 }
 
 /// Window title showing the active frequency and RDS status text if any.
@@ -25611,21 +25554,6 @@ mod tests {
         let legacy: Persisted = toml::from_str("center_hz = 100000000.0").expect("legacy config");
         assert!(!legacy.peak_hold);
         assert_eq!(legacy.dsp_config().spectrum_smoothing, 0.30);
-    }
-
-    #[test]
-    fn peak_trace_resets_on_geometry_change() {
-        assert!(!peak_trace_invalid(
-            1024,
-            1024,
-            145e6,
-            145e6 + 0.5,
-            2e6,
-            2e6
-        ));
-        assert!(peak_trace_invalid(1024, 2048, 145e6, 145e6, 2e6, 2e6));
-        assert!(peak_trace_invalid(1024, 1024, 145e6, 145e6 + 5.0, 2e6, 2e6));
-        assert!(peak_trace_invalid(1024, 1024, 145e6, 145e6, 2e6, 4e6));
     }
 
     #[test]

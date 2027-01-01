@@ -5,6 +5,19 @@ All notable changes are recorded here. Versioning and release steps are in
 
 ## [Unreleased]
 
+### Added
+- Spectrum FFT sizes 32768 and 65536 bins (in addition to 1024–16384).
+- Incremental viewport-resolution waterfall row cache for wide FFT sizes.
+
+### Fixed
+- Scope, peak-hold and waterfall rendering now use peak-preserving
+  bin-to-column aggregation instead of sampling one FFT bin per pixel/texel;
+  narrow carriers/spurs are no longer silently dropped at high FFT sizes.
+- Waterfall rows and peak hold now use raw FFT frames rather than the
+  smoothed scope EMA; peak hold is accumulated in the DSP thread so UI frame
+  drops cannot skip peaks.
+- Clarified spectrum smoothing direction in the tooltip.
+
 ## [0.1.2] - 2026-12-31
 
 ### Added

@@ -6399,7 +6399,6 @@ pub fn spawn(
                 // does not silently drop queued audio (and its final flush).
                 if engine.is_none() {
                     engine = Some(DecodeEngine::for_config(&cfg, thread_sstv_live.as_ref()));
-                    engine_cfg = Some(cfg.clone());
                     mode = Some(cfg.mode);
                     origin = None;
                 }

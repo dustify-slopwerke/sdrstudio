@@ -11,7 +11,13 @@ use std::collections::VecDeque;
 /// A spectrum snapshot, already FFT-shifted so bin 0 is the lowest frequency.
 #[derive(Clone)]
 pub struct SpectrumSnapshot {
+    /// Smoothed display bins for the spectrum trace.
     pub bins_db: Vec<f32>,
+    /// Per-bin maximum of raw (unsmoothed) frames accumulated in the DSP
+    /// thread since the last reset. Empty until the first FFT frame.
+    pub peak_bins_db: Vec<f32>,
+    /// Incremented by the UI to request a peak-hold reset.
+    pub peak_reset: u64,
     pub fft_size: usize,
     pub center_hz: f64,
     pub sample_rate: f64,
@@ -24,6 +30,8 @@ impl Default for SpectrumSnapshot {
     fn default() -> Self {
         Self {
             bins_db: vec![-120.0; 1024],
+            peak_bins_db: Vec::new(),
+            peak_reset: 0,
             fft_size: 1024,
             center_hz: 0.0,
             sample_rate: 2_048_000.0,
@@ -118,6 +126,83 @@ impl SpectrumSnapshot {
     }
 }
 
+/// Map each output column over `[view_low_hz, view_low_hz + view_span_hz)`
+/// to the inclusive-start/exclusive-end range of FFT bins whose frequency
+/// intervals overlap that column.  Adjacent ranges cover every bin in the
+/// viewed band, so peak-preserving aggregation never silently drops a bin
+/// when there are more FFT bins than output pixels.
+pub fn column_bin_ranges(
+    bin_count: usize,
+    bin_low_hz: f64,
+    bin_hz: f64,
+    view_low_hz: f64,
+    view_span_hz: f64,
+    width: usize,
+) -> Vec<(usize, usize)> {
+    if bin_count == 0 || width == 0 || bin_hz <= 0.0 || !view_span_hz.is_finite() {
+        return Vec::new();
+    }
+    let last_bin = bin_count as i64 - 1;
+    let mut ranges = Vec::with_capacity(width);
+    for x in 0..width {
+        let lo = view_low_hz + view_span_hz * x as f64 / width as f64;
+        let hi = view_low_hz + view_span_hz * (x + 1) as f64 / width as f64;
+        let raw_start = ((lo - bin_low_hz) / bin_hz).floor();
+        let raw_end = ((hi - bin_low_hz) / bin_hz).ceil();
+        let start = if raw_start.is_finite() {
+            (raw_start as i64).clamp(0, last_bin)
+        } else {
+            0
+        };
+        let end = if raw_end.is_finite() {
+            (raw_end as i64).clamp(start + 1, bin_count as i64)
+        } else {
+            bin_count as i64
+        };
+        ranges.push((start as usize, end as usize));
+    }
+    ranges
+}
+
+/// Max-pool dB bins over precomputed column bin ranges.  Taking the maximum
+/// (rather than one nearest bin) keeps narrow carriers/spurs visible when
+/// there are more FFT bins than display columns.
+pub fn aggregate_columns_max(bins: &[f32], ranges: &[(usize, usize)]) -> Vec<f32> {
+    ranges
+        .iter()
+        .map(|&(start, end)| {
+            let start = start.min(bins.len());
+            let end = end.min(bins.len()).max(start);
+            if start >= end {
+                f32::NEG_INFINITY
+            } else {
+                bins[start..end]
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max)
+            }
+        })
+        .collect()
+}
+
+/// Max-pool one encoded waterfall row (`0..=255`, monotonic in dB) over
+/// precomputed column bin ranges.  `u8::max` is equivalent to dB max because
+/// the encoding is monotonic and clipped at the floor.
+pub fn pool_row_bytes(row: &[u8], ranges: &[(usize, usize)]) -> Vec<u8> {
+    ranges
+        .iter()
+        .map(|&(start, end)| {
+            let start = start.min(row.len());
+            let end = end.min(row.len()).max(start);
+            if start >= end {
+                0
+            } else {
+                row[start..end].iter().copied().max().unwrap_or(0)
+            }
+        })
+        .collect()
+}
+
 /// Fixed-width waterfall history.  Rows store dB normalised to 0..255 over
 /// `WATERFALL_FLOOR_DB..=0`.
 pub const WATERFALL_FLOOR_DB: f32 = -120.0;
@@ -125,6 +210,10 @@ pub const WATERFALL_FLOOR_DB: f32 = -120.0;
 pub struct WaterfallStore {
     pub width: usize,
     pub rows: VecDeque<Vec<u8>>,
+    /// Monotonic id parallel to `rows` (oldest to newest).  Viewport caches
+    /// use these to append only new rows instead of re-pooling full history.
+    pub row_ids: VecDeque<u64>,
+    next_row_id: u64,
     pub capacity: usize,
     pub generation: u64,
     pub dropped: u64,
@@ -135,6 +224,8 @@ impl WaterfallStore {
         Self {
             width,
             rows: VecDeque::with_capacity(capacity),
+            row_ids: VecDeque::with_capacity(capacity),
+            next_row_id: 0,
             capacity,
             generation: 0,
             dropped: 0,
@@ -145,21 +236,31 @@ impl WaterfallStore {
         if width != self.width && width > 0 {
             self.width = width;
             self.rows.clear();
-            self.generation += 1;
+            self.row_ids.clear();
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
     pub fn push_row(&mut self, row: Vec<u8>) {
+        if self.capacity == 0 {
+            self.dropped += 1;
+            return;
+        }
         if self.rows.len() == self.capacity {
             self.rows.pop_front();
+            self.row_ids.pop_front();
             self.dropped += 1;
         }
+        let id = self.next_row_id;
+        self.next_row_id = self.next_row_id.wrapping_add(1);
         self.rows.push_back(row);
+        self.row_ids.push_back(id);
         self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.row_ids.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -308,11 +409,44 @@ mod tests {
         }
         SpectrumSnapshot {
             bins_db,
+            peak_bins_db: Vec::new(),
+            peak_reset: 0,
             fft_size: n,
             center_hz: center,
             sample_rate: rate,
             generation: 1,
             fft_us: 0.0,
+        }
+    }
+
+    #[test]
+    fn peak_preserving_columns_cover_every_narrow_bin() {
+        // 16384 bins across 4 MHz into 1547 columns: each column spans ~11
+        // bins, and a single-bin spur must survive regardless of bin phase.
+        let n = 16_384usize;
+        let width = 1547usize;
+        let rate = 4_000_000.0f64;
+        let center = 145_000_000.0f64;
+        let low_hz = center - rate / 2.0;
+        let bin_hz = rate / n as f64;
+        for spur in [0usize, 1, 7, 512, 4095, 8192, 12_345, n - 1] {
+            let mut bins = vec![-110.0f32; n];
+            bins[spur] = -30.0;
+            let ranges = column_bin_ranges(n, low_hz, bin_hz, low_hz, rate, width);
+            let cols = aggregate_columns_max(&bins, &ranges);
+            assert_eq!(cols.len(), width);
+            assert!(
+                cols.iter().any(|&v| v > -40.0),
+                "spur at bin {spur} was swallowed by aggregation"
+            );
+            let rows = pool_row_bytes(
+                &bins
+                    .iter()
+                    .map(|&db| crate::dsp::engine::db_to_byte(db))
+                    .collect::<Vec<_>>(),
+                &ranges,
+            );
+            assert!(rows.iter().any(|&v| v > 180), "spur at bin {spur} lost in bytes");
         }
     }
 
