@@ -16,7 +16,7 @@ While pre-1.0:
 - **Major** (`1.0.0` onward): incompatible changes, following SemVer.
 
 wavecore and SDR Studio are versioned independently. SDR Studio pins an exact
-compatible wavecore tag in `Cargo.toml`/`Cargo.lock` (currently `v0.1.2`) and
+compatible wavecore tag in `Cargo.toml`/`Cargo.lock` (currently `v0.1.3`) and
 notes it in the release.
 
 ## Release checklist

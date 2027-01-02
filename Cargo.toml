@@ -1,6 +1,6 @@
 [package]
 name = "sdrstudio"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "Digital-first SDR receiver studio with multi-protocol decoding, spectrum/waterfall and replayable diagnostics"
 license = "GPL-3.0-or-later"
@@ -23,7 +23,7 @@ name = "rsp-probe"
 path = "src/bin/rsp_probe.rs"
 
 [dependencies]
-wavecore = { git = "https://github.com/dustify-slopwerke/wavecore.git", tag = "v0.1.2" }
+wavecore = { git = "https://github.com/dustify-slopwerke/wavecore.git", tag = "v0.1.3" }
 anyhow = "1.0"
 chrono = "0.4"
 cpal = "0.18.2"

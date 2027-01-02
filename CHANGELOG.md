@@ -5,9 +5,14 @@ All notable changes are recorded here. Versioning and release steps are in
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-02
+
 ### Added
 - Spectrum FFT sizes 32768 and 65536 bins (in addition to 1024–16384).
 - Incremental viewport-resolution waterfall row cache for wide FFT sizes.
+
+### Changed
+- Uses wavecore `v0.1.3` (exact git tag pin).
 
 ### Fixed
 - Scope, peak-hold and waterfall rendering now use peak-preserving
@@ -17,6 +22,10 @@ All notable changes are recorded here. Versioning and release steps are in
   smoothed scope EMA; peak hold is accumulated in the DSP thread so UI frame
   drops cannot skip peaks.
 - Clarified spectrum smoothing direction in the tooltip.
+- Decoded packets are now labelled with the tuning active when their audio
+  was received, rather than the tuning of the block that completed decoding;
+  retuning during an FT8/FT4/WSPR (or other buffered) slot no longer
+  re-labels the decode with the new frequency.
 
 ## [0.1.2] - 2026-12-31
 
