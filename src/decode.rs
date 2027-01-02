@@ -9119,16 +9119,17 @@ impl DvbTEngine {
         if self.applied_program != 0
             && let Some(stats) = self.hub.timeline_stats(self.applied_program)
         {
+            let buffer_ms = (crate::avsync::AUDIO_LEAD_FRAMES as f64 + stats.lead_frames as f64)
+                .max(0.0)
+                * 1000.0
+                / 48_000.0;
+            diag.push(("Audio buffer".into(), format!("{buffer_ms:.0} ms")));
             diag.push((
-                "A/V lead".into(),
-                format!("{:+.0} ms", stats.lead_frames as f64 * 1000.0 / 48_000.0),
-            ));
-            diag.push((
-                "A/V audio".into(),
+                "Audio placement".into(),
                 format!(
-                    "{} placed · {} trimmed · {} reanchor",
-                    stats.audio_frames_placed,
-                    stats.audio_frames_trimmed,
+                    "{:.1} s · {:.1} ms trimmed · {} reanchor",
+                    stats.audio_frames_placed as f64 / 48_000.0,
+                    stats.audio_frames_trimmed as f64 * 1000.0 / 48_000.0,
                     stats.audio_reanchors
                 ),
             ));
@@ -10134,6 +10135,7 @@ pub fn spawn_iq<E: Into<EventSink>>(
                         q.push_back(chunk);
                     }
                 }
+                thread_stats.blocks.fetch_add(1, Ordering::Relaxed);
                 record_decode_time(&thread_stats, started, 0);
                 for event in batch_events {
                     let mut packet = build_batch_packet(

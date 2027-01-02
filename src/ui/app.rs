@@ -9121,35 +9121,122 @@ impl StudioApp {
         let _ = writeln!(out, "Channels: {}", self.channels.len());
         for channel in &self.channels {
             let m = &channel.metrics;
-            let _ = writeln!(
-                out,
-                "  CH{} {} · {:.4} MHz · {:.1} kHz · {} · pkts {} · bursts {} · SNR {:.1} dB · peak-bin {:.1} dB · frames {} · repaired {}",
-                channel.id,
-                if channel.id == self.active_channel {
-                    "(active)"
-                } else {
-                    ""
-                },
-                (self.radio_cfg.center_hz + channel.config.offset_hz) / 1e6,
-                channel.config.bandwidth_hz / 1e3,
-                channel.decode_cfg.mode.label(),
-                channel.packets,
-                m.bursts.load(Ordering::Relaxed),
-                load_f32(&m.in_channel_snr_db),
-                load_f32(&m.snr_db),
-                channel.decoder.stats.frames(),
-                channel.decoder.stats.repaired(),
-            );
-            if channel.id == self.active_channel {
+            let mode = channel.decode_cfg.mode;
+            let iq_mode = mode.uses_iq();
+            let wideband_iq = wideband_iq_mode(mode);
+            let active = if channel.id == self.active_channel {
+                "(active)"
+            } else {
+                ""
+            };
+            if wideband_iq {
+                let mut extra = String::new();
+                if let Some(hub) = &channel.dvbt_hub {
+                    let status = hub.status();
+                    extra = format!(
+                        " · DVB {} · {} service(s) · {} TS packets",
+                        if status.locked { "LOCKED" } else { "searching" },
+                        status.services,
+                        status
+                            .stats
+                            .iter()
+                            .find(|(label, _)| label == "TS packets")
+                            .map(|(_, value)| value.as_str())
+                            .unwrap_or("—"),
+                    );
+                }
                 let _ = writeln!(
                     out,
-                    "    noise floor {:.1} dB · channel SNR {:.1} dB · audio RMS {:.1} dB · freq error {:+.0} Hz · intermediate {} Hz",
-                    load_f32(&m.noise_floor_db),
+                    "  CH{} {} · {:.4} MHz · {:.1} kHz · {} · SNR {:.1} dB · peak-bin {:.1} dB{}",
+                    channel.id,
+                    active,
+                    (self.radio_cfg.center_hz + channel.config.offset_hz) / 1e6,
+                    channel.config.bandwidth_hz / 1e3,
+                    mode.label(),
                     load_f32(&m.in_channel_snr_db),
-                    load_f32(&m.audio_rms_db),
-                    load_f32(&m.peak_offset_hz),
-                    m.intermediate_rate.load(Ordering::Relaxed),
+                    load_f32(&m.snr_db),
+                    extra,
                 );
+            } else if iq_mode {
+                let _ = writeln!(
+                    out,
+                    "  CH{} {} · {:.4} MHz · {:.1} kHz · {} · pkts {} · SNR {:.1} dB · peak-bin {:.1} dB · frames {} · repaired {}",
+                    channel.id,
+                    active,
+                    (self.radio_cfg.center_hz + channel.config.offset_hz) / 1e6,
+                    channel.config.bandwidth_hz / 1e3,
+                    mode.label(),
+                    channel.packets,
+                    load_f32(&m.in_channel_snr_db),
+                    load_f32(&m.snr_db),
+                    channel.decoder.stats.frames(),
+                    channel.decoder.stats.repaired(),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  CH{} {} · {:.4} MHz · {:.1} kHz · {} · pkts {} · bursts {} · SNR {:.1} dB · peak-bin {:.1} dB · frames {} · repaired {}",
+                    channel.id,
+                    active,
+                    (self.radio_cfg.center_hz + channel.config.offset_hz) / 1e6,
+                    channel.config.bandwidth_hz / 1e3,
+                    mode.label(),
+                    channel.packets,
+                    m.bursts.load(Ordering::Relaxed),
+                    load_f32(&m.in_channel_snr_db),
+                    load_f32(&m.snr_db),
+                    channel.decoder.stats.frames(),
+                    channel.decoder.stats.repaired(),
+                );
+            }
+            if channel.id == self.active_channel {
+                let rate = m.intermediate_rate.load(Ordering::Relaxed);
+                if wideband_iq {
+                    let _ = writeln!(
+                        out,
+                        "    noise floor {:.1} dB · channel SNR {:.1} dB · IQ rate {}",
+                        load_f32(&m.noise_floor_db),
+                        load_f32(&m.in_channel_snr_db),
+                        format_iq_rate(rate),
+                    );
+                    if let Some(hub) = &channel.dvbt_hub {
+                        let status = hub.status();
+                        let _ = writeln!(
+                            out,
+                            "    DVB receiver: {} · {} service(s)",
+                            if status.locked { "LOCKED" } else { "searching" },
+                            status.services,
+                        );
+                        if let Some(tps) = &status.tps {
+                            let _ = writeln!(out, "    DVB-T: {}", tps_summary(tps));
+                        }
+                        if let Some(t2) = &status.t2 {
+                            let _ = writeln!(out, "    DVB-T2: {}", t2_summary(t2));
+                        }
+                        for (label, value) in &status.stats {
+                            let _ = writeln!(out, "    {label}: {value}");
+                        }
+                    }
+                } else if iq_mode {
+                    let _ = writeln!(
+                        out,
+                        "    noise floor {:.1} dB · channel SNR {:.1} dB · freq error {:+.0} Hz · IQ rate {}",
+                        load_f32(&m.noise_floor_db),
+                        load_f32(&m.in_channel_snr_db),
+                        load_f32(&m.peak_offset_hz),
+                        format_iq_rate(rate),
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    noise floor {:.1} dB · channel SNR {:.1} dB · audio RMS {:.1} dB · freq error {:+.0} Hz · intermediate {} Hz",
+                        load_f32(&m.noise_floor_db),
+                        load_f32(&m.in_channel_snr_db),
+                        load_f32(&m.audio_rms_db),
+                        load_f32(&m.peak_offset_hz),
+                        rate,
+                    );
+                }
                 if let Some(data) = m.rds.lock().clone() {
                     let _ = writeln!(
                         out,
@@ -9376,16 +9463,41 @@ impl StudioApp {
                 section(ui, "CHANNELS");
                 for channel in &self.channels {
                     let m = &channel.metrics;
+                    let mode = channel.decode_cfg.mode;
+                    let iq_mode = mode.uses_iq();
+                    let wideband_iq = wideband_iq_mode(mode);
                     let freq = (self.radio_cfg.center_hz + channel.config.offset_hz) / 1e6;
-                    key_value(
-                        ui,
-                        &format!(
-                            "CH{} · {:.4} MHz · {:.1} kHz",
-                            channel.id,
-                            freq,
-                            channel.config.bandwidth_hz / 1e3
-                        ),
-                        &format!(
+                    let summary = if wideband_iq {
+                        let mut text = format!(
+                            "SNR {:.1} dB · peak-bin {:.1} dB",
+                            load_f32(&m.in_channel_snr_db),
+                            load_f32(&m.snr_db),
+                        );
+                        if let Some(hub) = &channel.dvbt_hub {
+                            let status = hub.status();
+                            text.push_str(&format!(
+                                " · DVB {} · {} service(s)",
+                                if status.locked { "LOCKED" } else { "searching" },
+                                status.services,
+                            ));
+                        }
+                        text.push_str(&format!(" · {}", mode.label()));
+                        text
+                    } else if iq_mode {
+                        format!(
+                            "SNR {:.1} dB · peak-bin {:.1} dB · {}/min · {} pkts · {}",
+                            load_f32(&m.in_channel_snr_db),
+                            load_f32(&m.snr_db),
+                            channel
+                                .decoder
+                                .stats
+                                .rate_frames_per_min
+                                .load(Ordering::Relaxed),
+                            channel.packets,
+                            mode.label(),
+                        )
+                    } else {
+                        format!(
                             "SNR {:.1} dB · peak-bin {:.1} dB · {}/min · {} pkts · {} bursts · {}",
                             load_f32(&m.in_channel_snr_db),
                             load_f32(&m.snr_db),
@@ -9396,10 +9508,21 @@ impl StudioApp {
                                 .load(Ordering::Relaxed),
                             channel.packets,
                             m.bursts.load(Ordering::Relaxed),
-                            channel.decode_cfg.mode.label(),
+                            mode.label(),
+                        )
+                    };
+                    key_value(
+                        ui,
+                        &format!(
+                            "CH{} · {:.4} MHz · {:.1} kHz",
+                            channel.id,
+                            freq,
+                            channel.config.bandwidth_hz / 1e3
                         ),
+                        &summary,
                     );
                     if channel.id == self.active_channel {
+                        let rate = m.intermediate_rate.load(Ordering::Relaxed);
                         key_value(
                             ui,
                             "  Noise floor / bin",
@@ -9410,22 +9533,26 @@ impl StudioApp {
                             "  In-channel SNR",
                             &format!("{:.1} dB", load_f32(&m.in_channel_snr_db)),
                         );
-                        key_value(
-                            ui,
-                            "  Peak deviation",
-                            &format!("{:.0} Hz", load_f32(&m.peak_deviation)),
-                        );
-                        key_value(
-                            ui,
-                            "  Freq error",
-                            &format!("{:+.0} Hz", load_f32(&m.peak_offset_hz)),
-                        );
-                        key_value(ui, "  Audio RMS", &db_label(load_f32(&m.audio_rms_db)));
-                        key_value(
-                            ui,
-                            "  Intermediate",
-                            &format!("{} Hz", m.intermediate_rate.load(Ordering::Relaxed)),
-                        );
+                        if !wideband_iq {
+                            key_value(
+                                ui,
+                                "  Peak deviation",
+                                &format!("{:.0} Hz", load_f32(&m.peak_deviation)),
+                            );
+                            key_value(
+                                ui,
+                                "  Freq error",
+                                &format!("{:+.0} Hz", load_f32(&m.peak_offset_hz)),
+                            );
+                        }
+                        if !iq_mode {
+                            key_value(ui, "  Audio RMS", &db_label(load_f32(&m.audio_rms_db)));
+                        }
+                        if iq_mode {
+                            key_value(ui, "  IQ rate", &format_iq_rate(rate));
+                        } else {
+                            key_value(ui, "  Intermediate", &format!("{rate} Hz"));
+                        }
                     }
                 }
                 if let Some(dsp) = &self.dsp {
@@ -9440,17 +9567,37 @@ impl StudioApp {
                 section(ui, "DECODER");
                 if let Some(channel) = self.active() {
                     let dec = &channel.decoder;
-                    key_value(ui, "Mode", channel.decode_cfg.mode.label());
-                    key_value(ui, "Frames", &format!("{}", dec.stats.frames()));
-                    key_value(ui, "Repaired", &format!("{}", dec.stats.repaired()));
-                    key_value(
-                        ui,
-                        "Rate",
-                        &format!(
-                            "{}/min",
-                            dec.stats.rate_frames_per_min.load(Ordering::Relaxed)
-                        ),
-                    );
+                    let mode = channel.decode_cfg.mode;
+                    let wideband_iq = wideband_iq_mode(mode);
+                    key_value(ui, "Mode", mode.label());
+                    if wideband_iq {
+                        if let Some(hub) = &channel.dvbt_hub {
+                            let status = hub.status();
+                            key_value(
+                                ui,
+                                "DVB receiver",
+                                &format!(
+                                    "{} · {} service(s)",
+                                    if status.locked { "LOCKED" } else { "searching" },
+                                    status.services
+                                ),
+                            );
+                            for (label, value) in &status.stats {
+                                key_value(ui, label, value);
+                            }
+                        }
+                    } else {
+                        key_value(ui, "Frames", &format!("{}", dec.stats.frames()));
+                        key_value(ui, "Repaired", &format!("{}", dec.stats.repaired()));
+                        key_value(
+                            ui,
+                            "Rate",
+                            &format!(
+                                "{}/min",
+                                dec.stats.rate_frames_per_min.load(Ordering::Relaxed)
+                            ),
+                        );
+                    }
                     key_value(
                         ui,
                         "Mean block",
@@ -9461,11 +9608,13 @@ impl StudioApp {
                         "Max block",
                         &format!("{} µs", dec.stats.max_decode_us()),
                     );
-                    key_value(
-                        ui,
-                        "Fix level",
-                        &format!("{}", channel.decode_cfg.fix_level),
-                    );
+                    if !wideband_iq {
+                        key_value(
+                            ui,
+                            "Fix level",
+                            &format!("{}", channel.decode_cfg.fix_level),
+                        );
+                    }
                 } else {
                     ui.label(RichText::new("Decoder idle").size(11.0).color(FAINT));
                 }
@@ -11345,23 +11494,36 @@ impl StudioApp {
                     ui,
                     &format!("LIVE DIAGNOSTICS · CH{} · {}", channel_id, mode.label()),
                 );
-                metric_grid(
-                    ui,
-                    &[
-                        ("In-channel SNR", format!("{:.1} dB", m.0)),
-                        ("Peak-bin SNR", format!("{:.1} dB", m.1)),
-                        ("Audio RMS", format!("{:.1} dBFS", m.2)),
-                        ("Channel power", format!("{:.1} dBFS", m.3)),
-                        ("Noise floor", format!("{:.1} dB", m.4)),
-                        ("Freq error", format!("{:+.0} Hz", m.5)),
-                        ("Deviation", format!("{:.0} Hz", m.6)),
-                        ("Bursts", format!("{}", m.7)),
-                        ("Intermediate", format!("{} Hz", m.8)),
-                        ("Decoded", format!("{}", m.9)),
-                        ("Mean decode", format!("{:.1} ms", m.12 / 1000.0)),
-                        ("Backlog / repaired", format!("{} / {}", m.11, m.10)),
-                    ],
-                );
+                let iq_mode = mode.uses_iq();
+                let wideband_iq = wideband_iq_mode(mode);
+                let mut metric_items: Vec<(&str, String)> = Vec::with_capacity(12);
+                metric_items.push(("In-channel SNR", format!("{:.1} dB", m.0)));
+                metric_items.push(("Peak-bin SNR", format!("{:.1} dB", m.1)));
+                if !iq_mode {
+                    metric_items.push(("Audio RMS", format!("{:.1} dBFS", m.2)));
+                }
+                metric_items.push(("Channel power", format!("{:.1} dBFS", m.3)));
+                metric_items.push(("Noise floor", format!("{:.1} dB", m.4)));
+                if !wideband_iq {
+                    metric_items.push(("Freq error", format!("{:+.0} Hz", m.5)));
+                    metric_items.push(("Deviation", format!("{:.0} Hz", m.6)));
+                }
+                if !iq_mode {
+                    metric_items.push(("Bursts", format!("{}", m.7)));
+                }
+                if iq_mode {
+                    metric_items.push(("IQ rate", format_iq_rate(m.8)));
+                } else {
+                    metric_items.push(("Intermediate", format!("{} Hz", m.8)));
+                }
+                if !wideband_iq {
+                    metric_items.push(("Decoded", format!("{}", m.9)));
+                }
+                metric_items.push(("Mean decode", format!("{:.1} ms", m.12 / 1000.0)));
+                if !wideband_iq {
+                    metric_items.push(("Backlog / repaired", format!("{} / {}", m.11, m.10)));
+                }
+                metric_grid(ui, &metric_items);
                 if let Some(view) = &sstv {
                     // Keep the picture panel in place at all times so weak or
                     // failed attempts do not make it flicker in and out.
@@ -11443,7 +11605,7 @@ impl StudioApp {
                             status
                                 .error
                                 .as_deref()
-                                .map(|e| format!(" · {e}"))
+                                .map(|e| format!(" · audio: {e}"))
                                 .unwrap_or_default()
                         ))
                         .size(10.5)
@@ -11451,30 +11613,16 @@ impl StudioApp {
                     );
                     if let Some(tps) = &status.tps {
                         ui.label(
-                            RichText::new(format!(
-                                "{} · {:?} · {:?} · HP {:?} · GI {:?} · cell {:?}",
-                                tps.mode.label(),
-                                tps.constellation,
-                                tps.hierarchy,
-                                tps.code_rate_hp,
-                                tps.guard,
-                                tps.cell_id
-                            ))
-                            .size(10.0)
-                            .color(MUTED),
+                            RichText::new(tps_summary(tps))
+                                .size(10.0)
+                                .color(MUTED),
                         );
                     }
                     if let Some(t2) = &status.t2 {
                         ui.label(
-                            RichText::new(format!(
-                                "T2 {:?} · GI {:?} · {} PLP(s) · {} data symbols",
-                                t2.fft,
-                                t2.guard,
-                                t2.plps.len(),
-                                t2.num_data_symbols
-                            ))
-                            .size(10.0)
-                            .color(MUTED),
+                            RichText::new(t2_summary(t2))
+                                .size(10.0)
+                                .color(MUTED),
                         );
                     }
                     if !status.stats.is_empty() {
@@ -18867,6 +19015,53 @@ fn draw_sparkline(ui: &mut egui::Ui, values: &[f32], width: f32, height: f32, co
 /// panel is too narrow.  Column width is derived from the static titles plus a
 /// reserved value width, not from the live values, so changing numbers cannot
 /// reflow or jitter the grid.
+/// Wideband OFDM IQ modes: their channel spectrum is flat, so peak-based
+/// analog tuning metrics (peak offset/deviation) and packet counters are
+/// meaningless; the decoder's own diagnostics are shown instead.
+fn wideband_iq_mode(mode: DecodeMode) -> bool {
+    matches!(mode, DecodeMode::Dvbt | DecodeMode::Dvbt2 | DecodeMode::Dab)
+}
+
+fn format_iq_rate(hz: u32) -> String {
+    if hz >= 1_000_000 {
+        format!("{:.3} MS/s", hz as f64 / 1e6)
+    } else if hz >= 1_000 {
+        format!("{:.1} kS/s", hz as f64 / 1e3)
+    } else {
+        format!("{hz} S/s")
+    }
+}
+
+fn tps_summary(tps: &wavecore::dvbt::TpsInfo) -> String {
+    use wavecore::dvbt::Hierarchy;
+    let hierarchy = match tps.hierarchy {
+        Hierarchy::NonHierarchical => "non-hierarchical".to_string(),
+        Hierarchy::Alpha(a) => format!("alpha {a}"),
+        Hierarchy::Reserved(v) => format!("reserved {v}"),
+    };
+    format!(
+        "{} · {} · {} · HP {} · GI {} · cell {}",
+        tps.mode.label(),
+        constellation_text(tps.constellation),
+        hierarchy,
+        tps.code_rate_hp.label(),
+        tps.guard.label(),
+        tps.cell_id
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "—".into()),
+    )
+}
+
+fn t2_summary(t2: &wavecore::dvbt2::DvbT2Info) -> String {
+    format!(
+        "T2 {} · GI {} · {} PLP(s) · {} data symbols",
+        t2.fft.label(),
+        t2.guard.label(),
+        t2.plps.len(),
+        t2.num_data_symbols
+    )
+}
+
 fn metric_grid(ui: &mut egui::Ui, items: &[(&str, String)]) {
     if items.is_empty() {
         return;
@@ -25807,6 +26002,52 @@ mod tests {
         assert!(stations.is_empty());
         assert!(objects.is_empty());
         assert!(dv_positions.is_empty());
+    }
+
+    #[test]
+    fn dvb_diagnostic_formatting_hides_analog_metrics() {
+        assert!(wideband_iq_mode(DecodeMode::Dvbt));
+        assert!(wideband_iq_mode(DecodeMode::Dvbt2));
+        assert!(wideband_iq_mode(DecodeMode::Dab));
+        assert!(!wideband_iq_mode(DecodeMode::Adsb));
+        assert!(!wideband_iq_mode(DecodeMode::Aprs1200));
+        assert_eq!(format_iq_rate(10_000_000), "10.000 MS/s");
+        assert_eq!(format_iq_rate(62_500), "62.5 kS/s");
+        assert_eq!(format_iq_rate(500), "500 S/s");
+
+        let tps = wavecore::dvbt::TpsInfo {
+            mode: wavecore::dvbt::Mode::Mode8k,
+            guard: wavecore::dvbt::GuardInterval::Gi1_32,
+            constellation: wavecore::dvbt::Constellation::Qam64,
+            hierarchy: wavecore::dvbt::Hierarchy::NonHierarchical,
+            code_rate_hp: wavecore::dvbt::CodeRate::Rate2_3,
+            code_rate_lp: wavecore::dvbt::CodeRate::Rate1_2,
+            cell_id: None,
+            frame_number: 1,
+            length_bits: 23,
+        };
+        assert_eq!(
+            tps_summary(&tps),
+            "8K · 64-QAM · non-hierarchical · HP 2/3 · GI 1/32 · cell —"
+        );
+        let t2 = wavecore::dvbt2::DvbT2Info {
+            fft: wavecore::dvbt2::T2Fft::Fft32k,
+            guard: wavecore::dvbt2::T2Guard::Gi1_128,
+            extended: false,
+            pilot: wavecore::dvbt2::PilotPattern::Pp4,
+            cell_id: 12,
+            network_id: 34,
+            t2_system_id: 56,
+            num_t2_frames: 1,
+            num_data_symbols: 59,
+            plps: vec!["PLP0".into()],
+            l1_post_size: 0,
+            l1_post_info_size: 0,
+        };
+        assert_eq!(
+            t2_summary(&t2),
+            "T2 32K · GI 1/128 · 1 PLP(s) · 59 data symbols"
+        );
     }
 
     #[test]
