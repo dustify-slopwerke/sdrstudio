@@ -34,8 +34,10 @@ fn next_timeline_generation() -> u64 {
 /// Large enough to absorb decoder/FEC stalls and DSP batching jitter.
 pub const AUDIO_LEAD_FRAMES: u64 = 24_000;
 /// If a chunk maps further ahead than this, re-anchor the programme timeline
-/// at the live edge rather than stretching the buffer indefinitely.
-pub const MAX_AUDIO_LEAD_FRAMES: i64 = AUDIO_LEAD_FRAMES as i64 + 12_000; // 0.75 s
+/// at the live edge rather than stretching the buffer indefinitely.  The
+/// headroom above the 0.5 s target absorbs the burst-phase offset captured
+/// in the lead baseline (up to one T2 frame) plus the 100 ms drift deadband.
+pub const MAX_AUDIO_LEAD_FRAMES: i64 = AUDIO_LEAD_FRAMES as i64 + 24_000; // 1.0 s
 /// A chunk mapped further behind than this re-anchors instead of being
 /// trimmed; smaller lateness is trimmed so audio catches up to live edge.
 const MAX_AUDIO_LATE_FRAMES: i64 = 2 * 48_000;
@@ -65,6 +67,8 @@ pub struct AudioSegment {
     pub start_frame: u64,
     pub frames: u64,
     pub start_pts: i64,
+    /// Content PTS (unrolled) just past the last audio sample in the segment.
+    pub end_pts: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,10 +94,14 @@ struct TimelineState {
     /// persisted while its lead is being filled so repeated scheduling calls
     /// do not move the target.
     pending_anchor: Option<(i64, i64)>,
-    /// PTS anchor of the placed audio timeline (unrolled pts, bus frame).
-    /// Drift scaling is applied relative to this anchor so ppm corrections
-    /// accumulate over many chunks instead of rounding away per chunk.
-    map_base: Option<(i64, i64)>,
+    /// Content PTS (unrolled) at the end of the last placed audio segment.
+    last_end_pts: Option<i64>,
+    /// Lead error measured right after the current anchor, used as the
+    /// controller zero so burst-phase/anchor offsets are not mistaken for
+    /// clock drift and ramped into a permanent rate trim.
+    lead_baseline: Option<f64>,
+    /// Fractional output frames carried across chunks by drift resampling.
+    resample_frac: f64,
     /// Free-running wall anchor: PTS value at the given instant.  Used when
     /// the programme is not the live audio source (video-only tiles, muted
     /// monitor) and updated whenever the audio clock is sampled so a later
@@ -136,7 +144,9 @@ impl ProgramTimeline {
                 segments: VecDeque::new(),
                 pts_ref: None,
                 pending_anchor: None,
-                map_base: None,
+                last_end_pts: None,
+                lead_baseline: None,
+                resample_frac: 0.0,
                 free_anchor: None,
                 audio_expected: false,
                 video_wait_since: None,
@@ -165,7 +175,9 @@ impl ProgramTimeline {
         st.segments.clear();
         st.pts_ref = None;
         st.pending_anchor = None;
-        st.map_base = None;
+        st.last_end_pts = None;
+        st.lead_baseline = None;
+        st.resample_frac = 0.0;
         st.free_anchor = None;
         st.audio_expected = audio_expected;
         st.video_wait_since = None;
@@ -236,58 +248,63 @@ impl ProgramTimeline {
         }
     }
 
+    /// Unrolled content PTS and bus frame at the end of the placed audio.
+    /// Before the first segment is committed, the pending anchor is the
+    /// reference for the chunk that will be placed there.
+    fn audio_reference_locked(st: &TimelineState) -> Option<(i64, i64)> {
+        if let Some(last) = st.segments.back() {
+            let end_frame = last.start_frame as i64 + last.frames as i64;
+            let end_pts = st
+                .last_end_pts
+                .unwrap_or(last.start_pts + frames_to_ticks(last.frames));
+            return Some((end_pts, end_frame));
+        }
+        st.pending_anchor
+    }
+
     /// Map a PTS value to the absolute monitor-bus frame where its first
     /// sample should be placed.  Anchors to `written + AUDIO_LEAD_FRAMES` on
-    /// the first chunk after reset and after a discontinuity; otherwise
-    /// derives the frame from the most recent audio segment.
+    /// the first chunk after reset and after a discontinuity; afterwards the
+    /// chunk continues directly after the last placed segment when the PTS
+    /// is contiguous, or is placed relative to that cursor when the stream
+    /// really skipped ahead/back.
     pub fn audio_target_frame(&self, raw_pts: u64, written: u64, _now: Instant) -> i64 {
         let mut st = self.state.lock();
         let pts = Self::unroll_locked(&mut st, raw_pts);
         let written_i = written as i64;
         let scale = st.rate_scale;
         let frames_for = |delta_ticks: i64| -> i64 {
-            ((delta_ticks as f64) * (8.0 / 15.0) * scale).round() as i64
+            ((delta_ticks as f64) * (8.0 / 15.0) * scale).floor() as i64
         };
+        /// PTS differences smaller than this (~0.18 ms) are treated as
+        /// contiguous so resampling's sub-frame rounding never opens a tiny
+        /// silence gap between chunks.
+        const CONTIGUOUS_TICKS: i64 = 16;
         let mut reanchor = false;
         let mut target = written_i + AUDIO_LEAD_FRAMES as i64;
-        if st.segments.is_empty() {
-            match st.pending_anchor {
-                Some((anchor_pts, anchor_frame)) => {
-                    let delta = pts - anchor_pts;
-                    if delta < -PTS_BACKWARD_TOLERANCE || delta > PTS_FORWARD_SLACK {
-                        reanchor = true;
-                    } else {
-                        target = anchor_frame + frames_for(delta);
-                        if target > written_i + MAX_AUDIO_LEAD_FRAMES
-                            || target < written_i - MAX_AUDIO_LATE_FRAMES
-                        {
-                            reanchor = true;
-                        }
-                    }
-                }
-                None => reanchor = true,
-            }
-        } else {
-            let last = *st.segments.back().expect("non-empty segments");
-            let last_end_pts = last.start_pts + ((last.frames as i128 * 15) / 8) as i64;
-            let end_delta = pts - last_end_pts;
-            let (base_pts, base_frame) = st
-                .map_base
-                .unwrap_or((last.start_pts, last.start_frame as i64));
-            let predicted = base_frame + frames_for(pts - base_pts);
-            if end_delta < -PTS_BACKWARD_TOLERANCE || end_delta > PTS_FORWARD_SLACK {
-                reanchor = true;
-            } else if predicted > written_i + MAX_AUDIO_LEAD_FRAMES {
-                reanchor = true;
-            } else if predicted < written_i - MAX_AUDIO_LATE_FRAMES {
+        if let Some((ref_pts, ref_frame)) = Self::audio_reference_locked(&st) {
+            let delta = pts - ref_pts;
+            if delta < -PTS_BACKWARD_TOLERANCE || delta > PTS_FORWARD_SLACK {
                 reanchor = true;
             } else {
-                target = predicted;
+                target = if (0..=CONTIGUOUS_TICKS).contains(&delta) {
+                    ref_frame
+                } else {
+                    ref_frame + frames_for(delta)
+                };
+                if target > written_i + MAX_AUDIO_LEAD_FRAMES
+                    || target < written_i - MAX_AUDIO_LATE_FRAMES
+                {
+                    reanchor = true;
+                }
             }
+        } else {
+            reanchor = true;
         }
         if reanchor {
             st.segments.clear();
-            st.map_base = None;
+            st.pending_anchor = None;
+            st.last_end_pts = None;
             st.free_anchor = None;
             st.video_wait_since = None;
             // A discontinuity (dropped samples, decode stall, stream reset)
@@ -297,6 +314,8 @@ impl ProgramTimeline {
             st.rate_scale = 1.0;
             st.last_scale_update = None;
             st.lead_avg_frames = 0.0;
+            st.lead_baseline = None;
+            st.resample_frac = 0.0;
             st.last_audio = None;
             st.stats.rate_ppm = 0;
             st.stats.audio_reanchors += 1;
@@ -307,30 +326,89 @@ impl ProgramTimeline {
         target
     }
 
+    /// Output frames a chunk of `in_frames` decoded samples should occupy
+    /// under the current clock-drift trim.  Fractional frames are carried
+    /// across chunks so the long-term ratio matches `rate_scale` exactly;
+    /// the mixer resamples the chunk to this length, keeping placement
+    /// continuous instead of opening or overlapping per-chunk seams.
+    pub fn audio_resample_frames(&self, in_frames: usize) -> usize {
+        if in_frames == 0 {
+            return 0;
+        }
+        let mut st = self.state.lock();
+        let scale = st.rate_scale;
+        if (scale - 1.0).abs() < 1e-9 {
+            st.resample_frac = 0.0;
+            return in_frames;
+        }
+        let total = st.resample_frac + in_frames as f64 * (scale - 1.0);
+        let extra = total.floor();
+        st.resample_frac = total - extra;
+        let out = in_frames as i64 + extra as i64;
+        out.clamp(1, in_frames as i64 + 2048) as usize
+    }
+
+    /// Map `raw_pts` relative to a cursor (content PTS and bus frame at the
+    /// end of audio already placed in the current mixing block).  Returns
+    /// `None` when the PTS jump is a discontinuity, so callers fall back to
+    /// the timeline's own re-anchor path.
+    pub fn audio_target_after_cursor(
+        &self,
+        raw_pts: u64,
+        cursor_frame: i64,
+        cursor_pts_raw: u64,
+    ) -> Option<i64> {
+        let mut st = self.state.lock();
+        let cursor_pts = Self::unroll_locked(&mut st, cursor_pts_raw);
+        let pts = Self::unroll_locked(&mut st, raw_pts);
+        let delta = pts - cursor_pts;
+        if !(-PTS_BACKWARD_TOLERANCE..=PTS_FORWARD_SLACK).contains(&delta) {
+            return None;
+        }
+        const CONTIGUOUS_TICKS: i64 = 16;
+        let frames_for = |delta_ticks: i64| -> i64 {
+            ((delta_ticks as f64) * (8.0 / 15.0) * st.rate_scale).floor() as i64
+        };
+        Some(if (0..=CONTIGUOUS_TICKS).contains(&delta) {
+            cursor_frame
+        } else {
+            cursor_frame + frames_for(delta)
+        })
+    }
+
     /// Feed the clock-drift tracker with a newly arrived audio chunk and the
     /// absolute monitor-bus frame written when it was enqueued.  Called once
     /// per decode burst so repeated scheduling polls and burst lookahead do
-    /// not masquerade as drift.  The smoothed lead error nudges the
-    /// PTS->frame rate by a few ppm per second when it leaves a +/-100 ms
-    /// band, keeping the playout buffer centred without periodic jumps.
+    /// not masquerade as drift.  The first measurement after an anchor
+    /// captures the burst-phase offset as a baseline; only changes in lead
+    /// relative to that baseline drive the slow rate trim.
     pub fn note_audio_arrival(&self, raw_pts: u64, written: u64, now: Instant) {
         let mut st = self.state.lock();
         let pts = Self::unroll_locked(&mut st, raw_pts);
-        let (base_pts, base_frame) = match st.map_base {
-            Some(base) => base,
-            None => match st.pending_anchor {
-                Some((p, f)) => (p, f),
-                None => return,
-            },
+        let Some((base_pts, base_frame)) = Self::audio_reference_locked(&st) else {
+            return;
         };
         let scale = st.rate_scale;
         let predicted = base_frame
-            + ((pts - base_pts) as f64 * (8.0 / 15.0) * scale).round() as i64;
+            + ((pts - base_pts) as f64 * (8.0 / 15.0) * scale).floor() as i64;
         let error = predicted - (written as i64 + AUDIO_LEAD_FRAMES as i64);
         st.stats.lead_frames = error;
+        let baseline = match st.lead_baseline {
+            Some(value) => value,
+            None => {
+                // First measurement after the anchor establishes the
+                // burst-phase offset between the anchor chunk and the
+                // decode-batch arrival pattern.  Ignore it instead of
+                // treating it as a permanent lead deficit.
+                st.lead_baseline = Some(error as f64);
+                st.lead_avg_frames = 0.0;
+                error as f64
+            }
+        };
+        let relative = error as f64 - baseline;
         // Exponentially smoothed lead; bursts from T2 FEC frames add
         // short-lived lookahead which averages out.
-        st.lead_avg_frames += (error as f64 - st.lead_avg_frames) * 0.08;
+        st.lead_avg_frames += (relative - st.lead_avg_frames) * 0.08;
         let last_update = *st.last_scale_update.get_or_insert(now);
         let dt = now.saturating_duration_since(last_update).as_secs_f64();
         if dt >= 0.5 {
@@ -348,7 +426,8 @@ impl ProgramTimeline {
 
     /// Record a chunk that was actually mixed into the monitor output.
     /// `skip_frames` leading frames were trimmed as overdue; `placed_frames`
-    /// samples now start at absolute bus frame `start_frame`.
+    /// samples now start at absolute bus frame `start_frame`.  PTS advances
+    /// here use the nominal 15/8 ticks per frame (no drift trim).
     pub fn record_audio(
         &self,
         start_frame: u64,
@@ -360,10 +439,42 @@ impl ProgramTimeline {
         if placed_frames == 0 {
             return;
         }
+        let total = skip_frames + placed_frames;
+        let start_pts = advance_pts_raw(raw_pts, skip_frames);
+        let end_pts = advance_pts_raw(raw_pts, total);
+        self.record_audio_span(
+            start_frame,
+            start_pts,
+            end_pts,
+            skip_frames,
+            placed_frames,
+            now,
+        );
+    }
+
+    /// Record a placed audio slice with exact content PTS at its start and
+    /// end.  This variant is used after drift resampling, where the output
+    /// frame count no longer equals the content frame count.
+    pub fn record_audio_span(
+        &self,
+        start_frame: u64,
+        start_pts_raw: u64,
+        end_pts_raw: u64,
+        skip_frames: u64,
+        placed_frames: u64,
+        now: Instant,
+    ) {
+        if placed_frames == 0 {
+            return;
+        }
         let mut st = self.state.lock();
-        let base_pts = Self::unroll_locked(&mut st, raw_pts);
+        let mut start_pts = Self::unroll_locked(&mut st, start_pts_raw);
+        let mut end_pts = Self::unroll_locked(&mut st, end_pts_raw);
+        if end_pts < start_pts {
+            // Guard against a malformed slice ordering; keep the span forward.
+            end_pts = start_pts;
+        }
         let mut start_frame = start_frame;
-        let mut start_pts = base_pts + ((skip_frames as i128 * 15) / 8) as i64;
         let mut frames = placed_frames;
         // Chunks are normally placed in order; if an overlapping/out-of-order
         // chunk arrives, trim its overlapped head so segment lookups stay
@@ -377,19 +488,20 @@ impl ProgramTimeline {
                     return;
                 }
                 st.stats.audio_frames_trimmed += overlap;
+                let span = (end_pts - start_pts).max(0) as f64;
+                let keep = (frames - overlap) as f64 / frames as f64;
+                start_pts = end_pts - (span * keep).round() as i64;
                 start_frame = last_end;
-                start_pts += ((overlap as i128 * 15) / 8) as i64;
                 frames -= overlap;
             }
         }
         st.pending_anchor = None;
-        if st.map_base.is_none() || skip_frames > 0 {
-            st.map_base = Some((start_pts, start_frame as i64));
-        }
+        st.last_end_pts = Some(end_pts);
         st.segments.push_back(AudioSegment {
             start_frame,
             frames,
             start_pts,
+            end_pts,
         });
         st.stats.audio_chunks_placed += 1;
         st.stats.audio_frames_placed += frames;
@@ -415,7 +527,13 @@ impl ProgramTimeline {
         }
         let seg = chosen.unwrap_or(&st.segments[0]);
         let offset = frame - seg.start_frame as i64;
-        Some(seg.start_pts + ((offset as i128 * 15) / 8) as i64)
+        if seg.frames > 0 && seg.end_pts >= seg.start_pts {
+            let span = (seg.end_pts - seg.start_pts) as i128;
+            let delta = (offset as i128 * span) / seg.frames as i128;
+            Some(seg.start_pts + delta as i64)
+        } else {
+            Some(seg.start_pts + ((offset as i128 * 15) / 8) as i64)
+        }
     }
 
     /// Current presentation-time PTS (unrolled) for the programme.
@@ -484,6 +602,42 @@ impl ProgramTimeline {
         }
     }
 
+}
+
+/// Linearly resample an interleaved stereo chunk from `in_frames` to
+/// `out_frames`.  Endpoints map to endpoints so the last input sample and the
+/// first sample of the next contiguous chunk keep their original adjacency,
+/// which keeps chunk-boundary waveform continuity during clock-drift trim.
+pub fn resample_stereo_linear(input: &[f32], in_frames: usize, out_frames: usize) -> Vec<f32> {
+    if out_frames == 0 || in_frames == 0 {
+        return Vec::new();
+    }
+    if out_frames == in_frames {
+        return input[..in_frames * 2].to_vec();
+    }
+    let mut out = Vec::with_capacity(out_frames * 2);
+    if in_frames == 1 || out_frames == 1 {
+        let last = in_frames - 1;
+        for j in 0..out_frames {
+            let i = if out_frames == 1 { 0 } else { (j * last) / (out_frames - 1) };
+            out.push(input[i * 2]);
+            out.push(input[i * 2 + 1]);
+        }
+        return out;
+    }
+    let step = (in_frames - 1) as f64 / (out_frames - 1) as f64;
+    for j in 0..out_frames {
+        let pos = j as f64 * step;
+        let i0 = pos.floor() as usize;
+        let i0 = i0.min(in_frames - 1);
+        let i1 = (i0 + 1).min(in_frames - 1);
+        let frac = (pos - i0 as f64) as f32;
+        let l = input[i0 * 2] + (input[i1 * 2] - input[i0 * 2]) * frac;
+        let r = input[i0 * 2 + 1] + (input[i1 * 2 + 1] - input[i0 * 2 + 1]) * frac;
+        out.push(l);
+        out.push(r);
+    }
+    out
 }
 
 /// Convert a frame count at 48 kHz to 90 kHz ticks (rounded toward zero;
@@ -646,10 +800,13 @@ mod tests {
         let tl = ProgramTimeline::new(1, None);
         let t0 = Instant::now();
         tl.record_audio(24_000, 90_000, 0, 1_024, t0);
-        // Content PTS maps to frame 32_000 while the bus has only reached
-        // 3_000: lead error +5_000 frames (~104 ms), outside the 100 ms band.
-        // Repeated arrival samples build the smoothed error; time must pass
-        // before the rate trim is allowed to move.
+        // Establish the baseline lead at the target (0.5 s ahead): content
+        // PTS +15000 ticks maps to frame 32_000 and the bus is at 8_000.
+        tl.note_audio_arrival(90_000 + 15_000, 8_000, t0);
+        // Now the same content arrives with the bus only at 3_000: lead error
+        // +5_000 frames (~104 ms) relative to the baseline, outside the 100 ms
+        // band.  Repeated arrival samples build the smoothed error; time must
+        // pass before the rate trim is allowed to move.
         let mut now = t0;
         for _ in 0..10 {
             tl.note_audio_arrival(90_000 + 15_000, 3_000, now);
@@ -717,6 +874,86 @@ mod tests {
         let stats = tl.stats();
         assert_eq!(stats.audio_frames_placed, 1_400);
         assert_eq!(stats.audio_frames_trimmed, 100);
+    }
+
+    #[test]
+    fn burst_phase_bias_does_not_ramp_clock_trim() {
+        let tl = ProgramTimeline::new(1, None);
+        let t0 = Instant::now();
+        tl.record_audio(24_000, 90_000, 0, 1_024, t0);
+        // The first arrival measurement after the anchor carries a constant
+        // burst-phase offset (-8000 frames ~= -167 ms), as with a T2 decoder
+        // emitting a frame's worth of audio in one batch.  It must become
+        // the baseline, not a sustained lead error that ramps the trim.
+        let pts = 90_000u64 + 1_920 + 1_920;
+        let predicted = 25_024 + 1_024;
+        let written_bias = (predicted - 24_000 + 8_000) as u64;
+        let mut now = t0;
+        for _ in 0..400 {
+            now += Duration::from_secs(1);
+            tl.note_audio_arrival(pts, written_bias, now);
+        }
+        assert_eq!(tl.stats().rate_ppm, 0, "constant phase bias must not trim");
+        // A real change in lead relative to that baseline still drives the
+        // controller (content now arriving 6000 frames later than baseline).
+        for _ in 0..80 {
+            now += Duration::from_secs(1);
+            tl.note_audio_arrival(pts, written_bias + 6_000, now);
+        }
+        assert!(tl.stats().rate_ppm > 0, "rate_ppm={}", tl.stats().rate_ppm);
+    }
+
+    #[test]
+    fn drift_trim_resamples_chunks_and_keeps_placement_contiguous() {
+        let tl = ProgramTimeline::new(1, None);
+        let t0 = Instant::now();
+        // Anchor one 1024-frame chunk at frame 24_000, PTS 90_000.
+        tl.record_audio(24_000, 90_000, 0, 1_024, t0);
+        {
+            let mut st = tl.state.lock();
+            st.rate_scale = 1.0005; // +500 ppm stretch
+        }
+        let mut pts = 90_000u64 + 1_920;
+        let mut expected_out = 0u64;
+        let mut end_frame = 25_024i64;
+        for chunk in 0..200u64 {
+            let out = tl.audio_resample_frames(1_024);
+            assert!(out == 1_024 || out == 1_025, "out={out}");
+            expected_out += out as u64;
+            let written = (end_frame - 24_000).max(0) as u64;
+            let target = tl.audio_target_frame(pts, written, t0);
+            assert_eq!(target, end_frame, "chunk {chunk} must stay contiguous");
+            let end_pts = pts + 1_920;
+            tl.record_audio_span(target as u64, pts, end_pts, 0, out as u64, t0);
+            end_frame += out as i64;
+            pts = end_pts;
+        }
+        let expected = (200.0_f64 * 1_024.0 * 1.0005).floor() as u64;
+        assert!(
+            expected_out.abs_diff(expected) <= 1,
+            "out={expected_out} expected={expected}"
+        );
+        let stats = tl.stats();
+        assert_eq!(stats.audio_frames_trimmed, 0);
+        assert_eq!(stats.audio_reanchors, 0);
+    }
+
+    #[test]
+    fn linear_resampler_keeps_endpoint_samples() {
+        let input: Vec<f32> = (0..1_024)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.05).sin();
+                [s, -s]
+            })
+            .collect();
+        for out in [1_023usize, 1_024, 1_025] {
+            let res = resample_stereo_linear(&input, 1_024, out);
+            assert_eq!(res.len(), out * 2);
+            assert!((res[0] - input[0]).abs() < 1e-6);
+            assert!((res[1] - input[1]).abs() < 1e-6);
+            assert!((res[(out - 1) * 2] - input[(1_024 - 1) * 2]).abs() < 1e-6);
+            assert!((res[(out - 1) * 2 + 1] - input[(1_024 - 1) * 2 + 1]).abs() < 1e-6);
+        }
     }
 
     #[test]

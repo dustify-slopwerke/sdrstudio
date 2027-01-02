@@ -55,22 +55,28 @@ struct PendingDvb {
     channel_id: u32,
     timeline: Arc<ProgramTimeline>,
     timeline_generation: u64,
-    pts: Option<u64>,
-    pts_rem: u64,
+    /// Raw 33-bit content PTS at the first input sample of the chunk.
+    orig_pts: Option<u64>,
     samples: Vec<f32>,
+    in_frames: usize,
+    out_frames: usize,
+    prepared: bool,
     offset_frames: usize,
     gain: f32,
 }
 
 impl PendingDvb {
     fn from_chunk(chunk: ScheduledDvbAudio) -> Self {
+        let in_frames = chunk.samples.len() / 2;
         Self {
             channel_id: chunk.channel_id,
             timeline: chunk.timeline,
             timeline_generation: chunk.timeline_generation,
-            pts: chunk.pts,
-            pts_rem: 0,
+            orig_pts: chunk.pts,
             samples: chunk.samples,
+            in_frames,
+            out_frames: in_frames,
+            prepared: false,
             offset_frames: 0,
             gain: chunk.gain,
         }
@@ -84,21 +90,44 @@ impl PendingDvb {
         self.total_frames().saturating_sub(self.offset_frames)
     }
 
+    /// Raw content PTS at output-frame offset `out_offset` of this chunk.
+    /// Maps proportionally when drift trim resampled the chunk to a
+    /// different output length.
+    fn pts_at_offset(&self, out_offset: usize) -> u64 {
+        let orig = self.orig_pts.unwrap_or(0);
+        let out_frames = self.out_frames.max(1) as i128;
+        let ticks = ((out_offset as i128 * self.in_frames as i128 * 15) / (out_frames * 8)) as i64;
+        orig.wrapping_add(ticks as u64) & ((1u64 << 33) - 1)
+    }
+
+    fn current_pts(&self) -> Option<u64> {
+        self.orig_pts.map(|_| self.pts_at_offset(self.offset_frames))
+    }
+
+    /// Resample the chunk to the length the current clock-drift trim asks
+    /// for.  Done once, before the first sample is mixed.
+    fn prepare(&mut self, timeline: &ProgramTimeline) {
+        if self.prepared {
+            return;
+        }
+        self.prepared = true;
+        let out_frames = timeline.audio_resample_frames(self.in_frames);
+        if out_frames != self.in_frames && out_frames > 0 {
+            self.samples =
+                crate::avsync::resample_stereo_linear(&self.samples, self.in_frames, out_frames);
+            self.out_frames = out_frames;
+        } else {
+            self.out_frames = self.in_frames;
+        }
+    }
+
     fn sample_slice(&self, skip: usize, frames: usize) -> &[f32] {
         let start = (self.offset_frames + skip) * 2;
         &self.samples[start..start + frames * 2]
     }
 
     fn consume(&mut self, frames: usize) {
-        if frames == 0 {
-            return;
-        }
         self.offset_frames += frames;
-        if let Some(pts) = self.pts {
-            let num = frames as u64 * 15 + self.pts_rem;
-            self.pts = Some(pts.wrapping_add(num / 8) & ((1u64 << 33) - 1));
-            self.pts_rem = num % 8;
-        }
     }
 }
 
@@ -369,42 +398,58 @@ impl MixerCore {
         let block_start = bus.written_frames();
         let block_start_i = block_start as i64;
         let block_end = block_start_i + frames as i64;
-        let mut placements: Vec<(Arc<ProgramTimeline>, u64, u64, u64, u64)> = Vec::new();
-        let mut local_ends: Vec<(Arc<ProgramTimeline>, i64)> = Vec::new();
+        let mut placements: Vec<(Arc<ProgramTimeline>, u64, u64, u64, u64, u64)> = Vec::new();
+        let mut local_ends: Vec<(Arc<ProgramTimeline>, i64, u64)> = Vec::new();
         while let Some(mut front) = self.dvb_pending.pop_front() {
-            let Some(pts) = front.pts else {
+            let Some(pts) = front.current_pts() else {
                 continue;
             };
-            let remaining = front.remaining_frames();
-            if remaining == 0 {
+            if front.remaining_frames() == 0 {
                 continue;
             }
             let timeline = front.timeline.clone();
             let base_end = timeline.audio_last_end_frame().map(|e| e as i64);
-            let local_end = local_ends
+            let local = local_ends
                 .iter()
-                .find(|(t, _)| Arc::ptr_eq(t, &timeline))
-                .map(|(_, e)| *e);
-            let last_end = match (base_end, local_end) {
+                .find(|(t, _, _)| Arc::ptr_eq(t, &timeline))
+                .cloned();
+            let last_end = match (base_end, local.as_ref().map(|(_, f, _)| *f)) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
             let mut target = timeline.audio_target_frame(pts, block_start, now);
+            if let Some((_, end_frame, end_pts)) = local
+                && let Some(after) =
+                    timeline.audio_target_after_cursor(pts, end_frame, end_pts)
+            {
+                target = after;
+            }
+            if target >= block_end {
+                self.dvb_pending.push_front(front);
+                break;
+            }
+            front.prepare(&timeline);
+            let remaining = front.remaining_frames();
+            if remaining == 0 {
+                continue;
+            }
             // Trim any predicted overlap from this chunk's head before
             // mixing so it is not added twice to audio already in the
-            // buffer.
+            // buffer.  Snap sub-frame rounding gaps back to contiguous.
             let mut overlap_skip = 0usize;
-            if let Some(end) = last_end
-                && target < end
-            {
-                let overlap = (end - target) as usize;
-                if overlap >= remaining {
-                    continue;
+            if let Some(end) = last_end {
+                if target < end {
+                    let overlap = (end - target) as usize;
+                    if overlap >= remaining {
+                        continue;
+                    }
+                    overlap_skip = overlap;
+                    target = end;
+                } else if target > end && target - end <= 2 {
+                    target = end;
                 }
-                overlap_skip = overlap;
-                target = end;
             }
             if target >= block_end {
                 self.dvb_pending.push_front(front);
@@ -426,6 +471,9 @@ impl MixerCore {
                 break;
             }
             let gain = front.gain * if monitor_enabled { 1.0 } else { 0.0 };
+            let place_start_offset = front.offset_frames + skip;
+            let start_pts_raw = front.pts_at_offset(place_start_offset);
+            let end_pts_raw = front.pts_at_offset(place_start_offset + take);
             {
                 let slice = front.sample_slice(skip, take);
                 let prev = if skip > 0 {
@@ -455,13 +503,21 @@ impl MixerCore {
             let placed_end = start_frame as i64 + take as i64;
             if let Some(entry) = local_ends
                 .iter_mut()
-                .find(|(t, _)| Arc::ptr_eq(t, &timeline))
+                .find(|(t, _, _)| Arc::ptr_eq(t, &timeline))
             {
                 entry.1 = entry.1.max(placed_end);
+                entry.2 = end_pts_raw;
             } else {
-                local_ends.push((timeline.clone(), placed_end));
+                local_ends.push((timeline.clone(), placed_end, end_pts_raw));
             }
-            placements.push((timeline, start_frame, pts, skip as u64, take as u64));
+            placements.push((
+                timeline,
+                start_frame,
+                start_pts_raw,
+                end_pts_raw,
+                skip as u64,
+                take as u64,
+            ));
             if front.remaining_frames() > 0 {
                 self.dvb_pending.push_front(front);
                 break;
@@ -472,13 +528,27 @@ impl MixerCore {
         if written > 0 {
             let committed_end = block_start.saturating_add(written as u64);
             let recorded_at = Instant::now();
-            for (timeline, start_frame, raw_pts, skip, placed) in placements {
+            for (timeline, start_frame, start_pts, end_pts, skip, placed) in placements {
                 if start_frame >= committed_end {
                     continue;
                 }
                 let usable = (committed_end - start_frame).min(placed);
                 if usable > 0 {
-                    timeline.record_audio(start_frame, raw_pts, skip, usable, recorded_at);
+                    let end_usable = if usable == placed {
+                        end_pts
+                    } else {
+                        let total = (end_pts.wrapping_sub(start_pts)) & ((1u64 << 33) - 1);
+                        let part = ((total as u128 * usable as u128) / placed as u128) as u64;
+                        start_pts.wrapping_add(part) & ((1u64 << 33) - 1)
+                    };
+                    timeline.record_audio_span(
+                        start_frame,
+                        start_pts,
+                        end_usable,
+                        skip,
+                        usable,
+                        recorded_at,
+                    );
                 }
             }
         }
@@ -692,6 +762,188 @@ mod tests {
         };
         assert_eq!(queue_len, FEED_MAX_FRAMES);
         assert_eq!(first, Some(100.0), "oldest frames dropped first");
+    }
+
+    #[test]
+    fn t2_burst_audio_stays_continuous_without_trims() {
+        let shared = test_shared(1u64 << 1, true);
+        let (bus, mut consumer) = MonitorBus::new(2_000_000);
+        let clock = MonitorClock::new();
+        clock.attach(bus.clone());
+        let timeline = ProgramTimeline::new(7, Some(clock));
+        timeline.set_audio_expected(true);
+        let generation = timeline.generation();
+        let mut core = MixerCore::new(shared.clone());
+
+        let block = 480usize;
+        let total_blocks = 1200; // 12 s
+        let mut now = Instant::now();
+        let mut sim_time_frames = 0.0f64; // wall time in 48k frames
+        let mut next_burst = 0.0f64;
+        let mut audio_pos = 0u64; // global input sample index
+        let mut pts = 90_000i64;
+        let mut budget = 0.0f64;
+        let mut out: Vec<f32> = Vec::new();
+        for _b in 0..total_blocks {
+            while next_burst <= sim_time_frames {
+                // A T2 frame delivers ~10.17 chunks in one burst.
+                budget += 10413.312 / 1024.0;
+                let k = budget.floor() as usize;
+                budget -= k as f64;
+                let first_pts = pts;
+                for _ in 0..k {
+                    let frames = 1024usize;
+                    let start = audio_pos;
+                    let mut samples = Vec::with_capacity(frames * 2);
+                    for i in 0..frames {
+                        let n = start + i as u64;
+                        let s = (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
+                        samples.push(s);
+                        samples.push(s);
+                    }
+                    audio_pos += frames as u64;
+                    shared.dvb_in.lock().push_back(ScheduledDvbAudio {
+                        channel_id: 1,
+                        timeline: timeline.clone(),
+                        timeline_generation: generation,
+                        pts: Some((pts as u64) & ((1u64 << 33) - 1)),
+                        samples,
+                        gain: 1.0,
+                    });
+                    pts += (frames as i64) * 15 / 8;
+                }
+                timeline.note_audio_arrival(
+                    (first_pts as u64) & ((1u64 << 33) - 1),
+                    bus.written_frames(),
+                    now,
+                );
+                next_burst += 10413.312;
+            }
+            if bus.free() >= block {
+                let _ = core.pump(&bus, now, block);
+            }
+            sim_time_frames += block as f64;
+            now += Duration::from_nanos(10_000_000);
+        }
+        // Drain captured bus frames.
+        while let Ok(s) = consumer.pop() {
+            out.push(s);
+        }
+        let frames = out.len() / 2;
+        // Left channel only.
+        let left: Vec<f32> = (0..frames).map(|i| out[i * 2]).collect();
+        let stats = timeline.stats();
+        // Find first non-zero sample (audio start).
+        let start = left.iter().position(|&v| v.abs() > 1e-6).unwrap_or(frames);
+        // Max slope of the 440 Hz, 0.5 amplitude sine is 0.0288; a gap,
+        // overlap or phase jump at a chunk boundary would exceed 0.06.
+        let bad = (start + 1..frames)
+            .filter(|&i| (left[i] - left[i - 1]).abs() > 0.06)
+            .count();
+        assert!(stats.audio_frames_placed > 500_000);
+        assert_eq!(stats.audio_frames_trimmed, 0, "no audio should be trimmed");
+        assert_eq!(bad, 0, "audio output has discontinuities");
+    }
+
+    #[test]
+    fn drift_trim_resamples_between_chunks_without_gaps() {
+        let shared = test_shared(1u64 << 1, true);
+        let (bus, mut consumer) = MonitorBus::new(2_000_000);
+        let clock = MonitorClock::new();
+        clock.attach(bus.clone());
+        let timeline = ProgramTimeline::new(11, Some(clock));
+        timeline.set_audio_expected(true);
+        let generation = timeline.generation();
+        let mut core = MixerCore::new(shared.clone());
+
+        let chunk_frames = 960usize; // 2 x 480-frame mixer blocks
+        let chunk_ticks = 1_800i64;
+        let pts0 = 90_000u64;
+        // First chunk anchors at frame 24_000 and ends at 24_960 (a block
+        // boundary), so the bus has not raced past the next chunk's start.
+        shared.dvb_in.lock().push_back(ScheduledDvbAudio {
+            channel_id: 1,
+            timeline: timeline.clone(),
+            timeline_generation: generation,
+            pts: Some(pts0),
+            samples: vec![0.5f32; chunk_frames * 2],
+            gain: 1.0,
+        });
+        let blocks = 24_000 / 480 + chunk_frames / 480;
+        for _ in 0..blocks {
+            assert!(core.pump(&bus, Instant::now(), 480));
+        }
+        assert_eq!(timeline.stats().audio_frames_placed, chunk_frames as u64);
+
+        // Drive the drift trim to ~+320 ppm via sustained late-baseline
+        // measurements (content arriving ~6000 frames later than baseline).
+        let t0 = Instant::now();
+        let end_pts = pts0 + chunk_ticks as u64;
+        // Predicted target of end_pts is frame 24_960; written = 960 puts the
+        // lead exactly at the 0.5 s target (error 0 -> baseline).
+        let zero_written = chunk_frames as u64;
+        timeline.note_audio_arrival(end_pts, zero_written, t0);
+        assert_eq!(timeline.stats().rate_ppm, 0);
+        let mut now = t0;
+        for _ in 0..80 {
+            now += Duration::from_secs(1);
+            timeline.note_audio_arrival(end_pts, zero_written + 6_000, now);
+        }
+        let ppm = timeline.stats().rate_ppm;
+        assert!(ppm > 200, "ppm={ppm}");
+
+        // Queue 19 contiguous chunks: the trim must stretch them slightly
+        // (by a few frames across the run) while keeping the audio seamless.
+        let count = 20u64;
+        let mut pts = end_pts;
+        for _ in 1..count {
+            shared.dvb_in.lock().push_back(ScheduledDvbAudio {
+                channel_id: 1,
+                timeline: timeline.clone(),
+                timeline_generation: generation,
+                pts: Some(pts),
+                samples: vec![0.5f32; chunk_frames * 2],
+                gain: 1.0,
+            });
+            pts = pts.wrapping_add(chunk_ticks as u64) & ((1u64 << 33) - 1);
+        }
+        for _ in 0..46 {
+            assert!(core.pump(&bus, Instant::now(), 480));
+        }
+        let stats = timeline.stats();
+        assert_eq!(stats.audio_frames_trimmed, 0, "drift trim must not skip audio");
+        assert!(
+            stats.audio_frames_placed > count * chunk_frames as u64,
+            "expected stretched audio: {} frames for {} chunks",
+            stats.audio_frames_placed,
+            count
+        );
+
+        let mut left = Vec::new();
+        while let Ok(l) = consumer.pop() {
+            let _ = consumer.pop();
+            left.push(l);
+        }
+        let start = left
+            .iter()
+            .position(|&v| v.abs() > 1e-3)
+            .expect("audio start");
+        assert_eq!(start, 24_000);
+        let end = left
+            .iter()
+            .rposition(|&v| v.abs() > 1e-3)
+            .expect("audio end");
+        assert_eq!(
+            (end - start + 1) as u64,
+            stats.audio_frames_placed,
+            "placed audio must be one contiguous span"
+        );
+        for (i, &v) in left[start..=end].iter().enumerate() {
+            assert!(
+                (v - 0.5).abs() < 1e-3,
+                "gap or discontinuity at frame {i}: sample {v}"
+            );
+        }
     }
 
     #[test]

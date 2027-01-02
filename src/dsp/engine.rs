@@ -487,21 +487,69 @@ struct PendingDvbAudio {
     channel_id: u32,
     timeline: Arc<ProgramTimeline>,
     timeline_generation: u64,
-    /// Raw 33-bit PTS of the next unplaced sample (None only until the first
-    /// PES PTS is known, in which case the chunk is discarded).
-    pts: Option<u64>,
-    pts_rem: u64,
+    /// Raw 33-bit content PTS at the first input sample of the chunk.
+    orig_pts: Option<u64>,
     samples: Vec<f32>,
+    in_frames: usize,
+    out_frames: usize,
+    prepared: bool,
     offset_frames: usize,
 }
 
 impl PendingDvbAudio {
+    fn new(
+        channel_id: u32,
+        timeline: Arc<ProgramTimeline>,
+        timeline_generation: u64,
+        pts: Option<u64>,
+        samples: Vec<f32>,
+    ) -> Self {
+        let in_frames = samples.len() / 2;
+        Self {
+            channel_id,
+            timeline,
+            timeline_generation,
+            orig_pts: pts,
+            samples,
+            in_frames,
+            out_frames: in_frames,
+            prepared: false,
+            offset_frames: 0,
+        }
+    }
+
     fn total_frames(&self) -> usize {
         self.samples.len() / 2
     }
 
     fn remaining_frames(&self) -> usize {
         self.total_frames().saturating_sub(self.offset_frames)
+    }
+
+    fn pts_at_offset(&self, out_offset: usize) -> u64 {
+        let orig = self.orig_pts.unwrap_or(0);
+        let out_frames = self.out_frames.max(1) as i128;
+        let ticks = ((out_offset as i128 * self.in_frames as i128 * 15) / (out_frames * 8)) as i64;
+        orig.wrapping_add(ticks as u64) & ((1u64 << 33) - 1)
+    }
+
+    fn current_pts(&self) -> Option<u64> {
+        self.orig_pts.map(|_| self.pts_at_offset(self.offset_frames))
+    }
+
+    fn prepare(&mut self, timeline: &ProgramTimeline) {
+        if self.prepared {
+            return;
+        }
+        self.prepared = true;
+        let out_frames = timeline.audio_resample_frames(self.in_frames);
+        if out_frames != self.in_frames && out_frames > 0 {
+            self.samples =
+                crate::avsync::resample_stereo_linear(&self.samples, self.in_frames, out_frames);
+            self.out_frames = out_frames;
+        } else {
+            self.out_frames = self.in_frames;
+        }
     }
 
     fn sample_slice(&self, skip: usize, frames: usize) -> &[f32] {
@@ -511,15 +559,7 @@ impl PendingDvbAudio {
 
     /// Advance past `frames` samples (trimmed and/or placed).
     fn consume(&mut self, frames: usize) {
-        if frames == 0 {
-            return;
-        }
         self.offset_frames += frames;
-        if let Some(pts) = self.pts {
-            let num = frames as u64 * 15 + self.pts_rem;
-            self.pts = Some(pts.wrapping_add(num / 8) & ((1u64 << 33) - 1));
-            self.pts_rem = num % 8;
-        }
     }
 }
 
@@ -803,15 +843,13 @@ impl Engine {
                         });
                         continue;
                     }
-                    self.dvb_pending.push_back(PendingDvbAudio {
+                    self.dvb_pending.push_back(PendingDvbAudio::new(
                         channel_id,
                         timeline,
-                        timeline_generation: chunk.timeline_generation,
-                        pts: Some(pts),
-                        pts_rem: 0,
-                        samples: chunk.samples,
-                        offset_frames: 0,
-                    });
+                        chunk.timeline_generation,
+                        Some(pts),
+                        chunk.samples,
+                    ));
                     self.dvb_active_until = Some(Instant::now() + Duration::from_millis(1_500));
                     continue;
                 }
@@ -893,8 +931,8 @@ impl Engine {
             }
             let dvb_active = self.dvb_active_until.is_some_and(|t| now < t)
                 || !self.dvb_pending.is_empty();
-            let mut placements: Vec<(Arc<ProgramTimeline>, u64, u64, u64, u64)> = Vec::new();
-            let mut local_ends: Vec<(Arc<ProgramTimeline>, i64)> = Vec::new();
+            let mut placements: Vec<(Arc<ProgramTimeline>, u64, u64, u64, u64, u64)> = Vec::new();
+            let mut local_ends: Vec<(Arc<ProgramTimeline>, i64, u64)> = Vec::new();
             let mut block_start = 0u64;
             let mut will_push = !self.monitor_mix_left.is_empty();
             if dvb_active {
@@ -922,39 +960,55 @@ impl Engine {
                     let block_start_i = block_start as i64;
                     let block_end = block_start_i + target_len as i64;
                     while let Some(mut front) = self.dvb_pending.pop_front() {
-                        let Some(pts) = front.pts else {
+                        let Some(pts) = front.current_pts() else {
                             continue;
                         };
-                        let remaining = front.remaining_frames();
-                        if remaining == 0 {
+                        if front.remaining_frames() == 0 {
                             continue;
                         }
                         let timeline = front.timeline.clone();
                         let base_end = timeline.audio_last_end_frame().map(|e| e as i64);
-                        let local_end = local_ends
+                        let local = local_ends
                             .iter()
-                            .find(|(t, _)| Arc::ptr_eq(t, &timeline))
-                            .map(|(_, e)| *e);
-                        let last_end = match (base_end, local_end) {
+                            .find(|(t, _, _)| Arc::ptr_eq(t, &timeline))
+                            .cloned();
+                        let last_end = match (base_end, local.as_ref().map(|(_, f, _)| *f)) {
                             (Some(a), Some(b)) => Some(a.max(b)),
                             (Some(a), None) => Some(a),
                             (None, Some(b)) => Some(b),
                             (None, None) => None,
                         };
                         let mut target = timeline.audio_target_frame(pts, block_start, now);
+                        if let Some((_, end_frame, end_pts)) = local
+                            && let Some(after) =
+                                timeline.audio_target_after_cursor(pts, end_frame, end_pts)
+                        {
+                            target = after;
+                        }
+                        if target >= block_end {
+                            self.dvb_pending.push_front(front);
+                            break;
+                        }
+                        front.prepare(&timeline);
+                        let remaining = front.remaining_frames();
+                        if remaining == 0 {
+                            continue;
+                        }
                         // Trim a predicted overlap from this chunk head before
                         // mixing (avoids double-adding samples already in the
                         // block) and smoothly bridge the resulting step.
                         let mut overlap_skip = 0usize;
-                        if let Some(end) = last_end
-                            && target < end
-                        {
-                            let overlap = (end - target) as usize;
-                            if overlap >= remaining {
-                                continue;
+                        if let Some(end) = last_end {
+                            if target < end {
+                                let overlap = (end - target) as usize;
+                                if overlap >= remaining {
+                                    continue;
+                                }
+                                overlap_skip = overlap;
+                                target = end;
+                            } else if target > end && target - end <= 2 {
+                                target = end;
                             }
-                            overlap_skip = overlap;
-                            target = end;
                         }
                         if target >= block_end {
                             self.dvb_pending.push_front(front);
@@ -983,6 +1037,9 @@ impl Engine {
                             .unwrap_or(1.0)
                             * self.monitor_scale
                             * if monitor_enabled { 1.0 } else { 0.0 };
+                        let place_start_offset = front.offset_frames + skip;
+                        let start_pts_raw = front.pts_at_offset(place_start_offset);
+                        let end_pts_raw = front.pts_at_offset(place_start_offset + take);
                         {
                             let slice = front.sample_slice(skip, take);
                             let prev = if skip > 0 {
@@ -1012,16 +1069,18 @@ impl Engine {
                         let placed_end = start_frame as i64 + take as i64;
                         if let Some(entry) = local_ends
                             .iter_mut()
-                            .find(|(t, _)| Arc::ptr_eq(t, &timeline))
+                            .find(|(t, _, _)| Arc::ptr_eq(t, &timeline))
                         {
                             entry.1 = entry.1.max(placed_end);
+                            entry.2 = end_pts_raw;
                         } else {
-                            local_ends.push((timeline.clone(), placed_end));
+                            local_ends.push((timeline.clone(), placed_end, end_pts_raw));
                         }
                         placements.push((
                             timeline,
                             start_frame,
-                            pts,
+                            start_pts_raw,
+                            end_pts_raw,
                             skip as u64,
                             take as u64,
                         ));
@@ -1046,15 +1105,25 @@ impl Engine {
                 if !placements.is_empty() && written > 0 {
                     let committed_end = block_start.saturating_add(written as u64);
                     let recorded_at = Instant::now();
-                    for (timeline, start_frame, raw_pts, skip, placed) in placements {
+                    for (timeline, start_frame, start_pts, end_pts, skip, placed) in placements {
                         if start_frame >= committed_end {
                             continue;
                         }
                         let usable = (committed_end - start_frame).min(placed);
                         if usable > 0 {
-                            timeline.record_audio(
+                            let end_usable = if usable == placed {
+                                end_pts
+                            } else {
+                                let total =
+                                    (end_pts.wrapping_sub(start_pts)) & ((1u64 << 33) - 1);
+                                let part =
+                                    ((total as u128 * usable as u128) / placed as u128) as u64;
+                                start_pts.wrapping_add(part) & ((1u64 << 33) - 1)
+                            };
+                            timeline.record_audio_span(
                                 start_frame,
-                                raw_pts,
+                                start_pts,
+                                end_usable,
                                 skip,
                                 usable,
                                 recorded_at,
