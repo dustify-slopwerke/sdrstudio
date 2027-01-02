@@ -6194,7 +6194,7 @@ impl StudioApp {
                         "{} · {:.4} MHz{}",
                         active_label,
                         self.radio_cfg.center_hz / 1e6,
-                        if self.running() { " ●" } else { "" }
+                        if self.running() { " · RX" } else { "" }
                     );
                     // Configured radios with display metadata.
                     let mut radio_entries: Vec<(u32, String, bool)> = Vec::new();
