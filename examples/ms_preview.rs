@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sdrstudio::multiscreen::DvbTHub;
@@ -34,7 +34,7 @@ fn main() -> eframe::Result {
         .and_then(|s| s.parse().ok())
         .unwrap_or(10_000_000.0);
 
-    let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+    let hub = DvbTHub::new(1, Arc::new(AtomicU64::new(0)));
     let video_on = std::env::var("MS_NO_VIDEO")
         .map(|v| v != "1")
         .unwrap_or(true);

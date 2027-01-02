@@ -113,6 +113,9 @@ struct TimelineState {
     last_scale_update: Option<Instant>,
     /// Smoothed lead error (frames) used by the clock-drift tracker.
     lead_avg_frames: f64,
+    /// Last source PCM sample placed for this programme, used to smooth a
+    /// tiny amplitude step when clock-drift correction trims chunk heads.
+    last_audio: Option<(f32, f32)>,
     stats: TimelineStats,
 }
 
@@ -140,6 +143,7 @@ impl ProgramTimeline {
                 rate_scale: 1.0,
                 last_scale_update: None,
                 lead_avg_frames: 0.0,
+                last_audio: None,
                 stats: TimelineStats::default(),
             }),
         })
@@ -168,6 +172,7 @@ impl ProgramTimeline {
         st.rate_scale = 1.0;
         st.last_scale_update = None;
         st.lead_avg_frames = 0.0;
+        st.last_audio = None;
         st.stats.rate_ppm = 0;
         st.stats.resets += 1;
     }
@@ -182,6 +187,26 @@ impl ProgramTimeline {
 
     pub fn is_audio_expected(&self) -> bool {
         self.state.lock().audio_expected
+    }
+
+    /// Monitor-bus frame at which the most recently recorded audio segment
+    /// ends, when any audio has been placed.
+    pub fn audio_last_end_frame(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .segments
+            .back()
+            .map(|seg| seg.start_frame.saturating_add(seg.frames))
+    }
+
+    /// Last source PCM sample of audio placed on this timeline.  Placement
+    /// uses it to bridge a trimmed chunk head without an audible click.
+    pub fn last_audio_sample(&self) -> Option<(f32, f32)> {
+        self.state.lock().last_audio
+    }
+
+    pub fn note_last_audio_sample(&self, left: f32, right: f32) {
+        self.state.lock().last_audio = Some((left, right));
     }
 
     pub fn stats(&self) -> TimelineStats {
@@ -272,6 +297,7 @@ impl ProgramTimeline {
             st.rate_scale = 1.0;
             st.last_scale_update = None;
             st.lead_avg_frames = 0.0;
+            st.last_audio = None;
             st.stats.rate_ppm = 0;
             st.stats.audio_reanchors += 1;
             target = written_i + AUDIO_LEAD_FRAMES as i64;

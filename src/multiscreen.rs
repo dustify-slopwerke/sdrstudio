@@ -524,7 +524,7 @@ struct VideoRoutes {
 /// and the multiscreen viewport.
 pub struct DvbTHub {
     pub channel_id: u32,
-    pub monitor_mask: Arc<AtomicU32>,
+    pub monitor_mask: Arc<AtomicU64>,
     monitor_enabled: Mutex<Option<Arc<AtomicBool>>>,
     monitor_paused: Mutex<Option<Arc<AtomicBool>>>,
     selected_program: AtomicU16,
@@ -553,7 +553,7 @@ pub struct DvbTHub {
 }
 
 impl DvbTHub {
-    pub fn new(channel_id: u32, monitor_mask: Arc<AtomicU32>) -> Arc<Self> {
+    pub fn new(channel_id: u32, monitor_mask: Arc<AtomicU64>) -> Arc<Self> {
         Self::new_with_clock(channel_id, monitor_mask, MonitorClock::new())
     }
 
@@ -561,7 +561,7 @@ impl DvbTHub {
     /// sound-card playback clock.
     pub fn new_with_clock(
         channel_id: u32,
-        monitor_mask: Arc<AtomicU32>,
+        monitor_mask: Arc<AtomicU64>,
         monitor_clock: Arc<MonitorClock>,
     ) -> Arc<Self> {
         Arc::new(DvbTHub {
@@ -832,10 +832,10 @@ impl DvbTHub {
     /// Whether the application is currently routing this channel's decoder
     /// audio to the monitor output (channel selected and not muted).
     pub fn monitoring(&self) -> bool {
-        if self.channel_id == 0 || self.channel_id >= 32 {
+        if self.channel_id == 0 || self.channel_id >= 64 {
             return false;
         }
-        if self.monitor_mask.load(Ordering::Relaxed) & (1 << self.channel_id) == 0 {
+        if self.monitor_mask.load(Ordering::Relaxed) & (1u64 << self.channel_id) == 0 {
             return false;
         }
         let enabled = self
@@ -876,10 +876,10 @@ impl DvbTHub {
         if program == 0 || self.selected_program.load(Ordering::Relaxed) != program {
             return false;
         }
-        if self.channel_id == 0 || self.channel_id >= 32 {
+        if self.channel_id == 0 || self.channel_id >= 64 {
             return false;
         }
-        self.monitor_mask.load(Ordering::Relaxed) & (1 << self.channel_id) != 0
+        self.monitor_mask.load(Ordering::Relaxed) & (1u64 << self.channel_id) != 0
     }
 
     /// Select the programme whose audio should play.  Enables the channel's
@@ -888,9 +888,9 @@ impl DvbTHub {
     /// programme's timeline switches to free-run.
     pub fn select_program(&self, program: u16) {
         let previous = self.selected_program.swap(program, Ordering::Relaxed);
-        if program != 0 && self.channel_id < 32 {
+        if program != 0 && self.channel_id < 64 {
             self.monitor_mask
-                .fetch_or(1u32 << self.channel_id, Ordering::Relaxed);
+                .fetch_or(1u64 << self.channel_id, Ordering::Relaxed);
             if let Some(enabled) = self.monitor_enabled.lock().as_ref() {
                 enabled.store(true, Ordering::Relaxed);
             }
@@ -1094,7 +1094,7 @@ mod tests {
 
     #[test]
     fn hub_timelines_are_per_programme_and_reset_on_selection() {
-        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        let hub = DvbTHub::new(1, Arc::new(AtomicU64::new(0)));
         let first = hub.timeline_for(20);
         assert!(Arc::ptr_eq(&first, &hub.timeline_for(20)));
         assert!(!Arc::ptr_eq(&first, &hub.timeline_for(30)));
@@ -1114,7 +1114,7 @@ mod tests {
 
     #[test]
     fn audio_timeline_stays_live_while_monitor_muted() {
-        let mask = Arc::new(AtomicU32::new(0));
+        let mask = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(false));
         let hub = DvbTHub::new(3, mask.clone());
         hub.set_monitor_enabled_handle(enabled.clone());
@@ -1249,7 +1249,7 @@ mod tests {
 
     #[test]
     fn selecting_a_programme_enables_channel_monitor_and_master_switch() {
-        let mask = Arc::new(AtomicU32::new(0));
+        let mask = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(false));
         let hub = DvbTHub::new(3, mask.clone());
         hub.set_monitor_enabled_handle(enabled.clone());
@@ -1264,7 +1264,7 @@ mod tests {
 
     #[test]
     fn epg_labels_update_and_clear_with_stream() {
-        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        let hub = DvbTHub::new(1, Arc::new(AtomicU64::new(0)));
         let services = vec![
             svc(
                 20,
@@ -1380,7 +1380,7 @@ mod tests {
 
     #[test]
     fn reacquire_partial_snapshot_keeps_selection_and_audio_expected() {
-        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        let hub = DvbTHub::new(1, Arc::new(AtomicU64::new(0)));
         assert!(hub.update_services(&[tv_service(20), tv_service(30)]));
         hub.select_program(20);
         let timeline = hub.timeline_for(20);
@@ -1408,7 +1408,7 @@ mod tests {
 
     #[test]
     fn reacquire_without_reset_survives_empty_and_partial_snapshots() {
-        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        let hub = DvbTHub::new(1, Arc::new(AtomicU64::new(0)));
         assert!(hub.update_services(&[tv_service(20), tv_service(30)]));
         hub.select_program(20);
         let timeline = hub.timeline_for(20);
@@ -1427,7 +1427,7 @@ mod tests {
 
     #[test]
     fn selecting_same_programme_rearms_cleared_timeline() {
-        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        let hub = DvbTHub::new(1, Arc::new(AtomicU64::new(0)));
         hub.select_program(20);
         let timeline = hub.timeline_for(20);
         timeline.set_audio_expected(false);
@@ -1437,7 +1437,7 @@ mod tests {
 
     #[test]
     fn programme_and_selection_expire_after_grace() {
-        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        let hub = DvbTHub::new(1, Arc::new(AtomicU64::new(0)));
         assert!(hub.update_services(&[tv_service(20), tv_service(30)]));
         hub.select_program(20);
         // First missing snapshot starts the grace timers.

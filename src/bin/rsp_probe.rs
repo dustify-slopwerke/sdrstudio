@@ -263,7 +263,7 @@ fn main() -> Result<()> {
         snr_history: snr_history.clone(),
         generation: 1,
     }]));
-    let monitor_mask = Arc::new(std::sync::atomic::AtomicU32::new(1 << 1));
+    let monitor_mask = Arc::new(std::sync::atomic::AtomicU64::new(1u64 << 1));
     let recorder = Arc::new(Mutex::new(radio::RecorderControl::default()));
     if let Some(dir) = &args.record_dir {
         match recorder
@@ -284,6 +284,8 @@ fn main() -> Result<()> {
         monitor_mask,
         voice_audio: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         hifi_audio: None,
+        mixer_feed: None,
+        display_active: None,
         recorder: recorder.clone(),
     };
     let audio_filter = match mode {

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,7 @@ const APRS_IS_CHANNEL: u32 = u32::MAX;
 /// Maximum simultaneous decoders.  Channel IDs start at 1 and the live monitor
 /// mix is selected by a `u32` bitmask (`1 << id`), so IDs 1..=31 fit; bit 0 is
 /// unused and ID 32 would overflow the mask.
-const MAX_DECODERS: usize = 31;
+const MAX_DECODERS: usize = 63;
 
 /// ADIF modes enabled for PSK Reporter upload.  FT2 and WSPR-15 are withheld
 /// until checked against the PSK Reporter test listener.
@@ -602,11 +602,13 @@ pub struct StudioApp {
     next_packet_id: Arc<std::sync::atomic::AtomicU64>,
     channel_sinks: Arc<Mutex<Vec<ChannelSinks>>>,
     /// Bit mask of the channels being listened to (bit `1 << id`).
-    monitor_mask: Arc<AtomicU32>,
+    monitor_mask: Arc<AtomicU64>,
 
     // audio
     /// Current monitor bus; replaced when the output device changes.
     monitor_bus: Arc<RwLock<Arc<MonitorBus>>>,
+    /// Central mixer: sole writer to `monitor_bus` for all radios.
+    monitor_mixer: Arc<crate::monitor_mixer::MonitorMixer>,
     /// Shared handle the DVB-T presentation timelines use to read the
     /// sound-card playback position; follows `monitor_bus` replacements.
     monitor_clock: Arc<MonitorClock>,
@@ -985,8 +987,8 @@ impl StudioApp {
                             channel_id_map.get(id).copied()
                         }
                     })
-                    .filter(|id| *id < 32)
-                    .fold(0u32, |mask, id| mask | (1u32 << id))
+                    .filter(|id| *id < 64)
+                    .fold(0u64, |mask, id| mask | (1u64 << id))
             })
             .unwrap_or(0);
         let left_width = persisted
@@ -1058,6 +1060,15 @@ impl StudioApp {
             monitor_clock.attach(monitor_bus.read().clone());
         }
         let output_devices = crate::audio::output_devices();
+        let monitor_enabled = Arc::new(AtomicBool::new(false));
+        let monitor_paused = Arc::new(AtomicBool::new(false));
+        let monitor_mask = Arc::new(AtomicU64::new(monitor_mask_initial));
+        let monitor_mixer = crate::monitor_mixer::MonitorMixer::new(
+            monitor_bus.clone(),
+            monitor_enabled.clone(),
+            monitor_paused.clone(),
+            monitor_mask.clone(),
+        );
 
         let (restored, restored_dv) = load_session();
         let next_id = restored
@@ -1103,8 +1114,9 @@ impl StudioApp {
             initial_decode,
             next_packet_id: Arc::new(std::sync::atomic::AtomicU64::new(next_id)),
             channel_sinks: Arc::new(Mutex::new(Vec::new())),
-            monitor_mask: Arc::new(AtomicU32::new(monitor_mask_initial)),
+            monitor_mask,
             monitor_bus,
+            monitor_mixer,
             monitor_clock,
             audio_output,
             output_devices,
@@ -1209,8 +1221,8 @@ impl StudioApp {
                 .as_ref()
                 .map(|saved| saved.lock_vfos)
                 .unwrap_or(true),
-            monitor_enabled: Arc::new(AtomicBool::new(false)),
-            monitor_paused: Arc::new(AtomicBool::new(false)),
+            monitor_enabled,
+            monitor_paused,
             volume: volume_atomic,
             output,
             playback,
@@ -1586,6 +1598,8 @@ impl StudioApp {
             monitor_mask: self.monitor_mask.clone(),
             voice_audio: self.voice_queue.clone(),
             hifi_audio: Some(self.hifi_queue.clone()),
+            mixer_feed: Some(self.monitor_mixer.register_feed()),
+            display_active: None,
             recorder: self.recorder.clone(),
         };
         self.dsp_cfg.center_hz = self.radio_cfg.center_hz;
@@ -1930,14 +1944,14 @@ impl StudioApp {
 
     /// Whether a decoder's audio is mixed into the monitor output.
     fn monitored(&self, id: u32) -> bool {
-        id < 32 && self.monitor_mask.load(Ordering::Relaxed) & (1u32 << id) != 0
+        id < 64 && self.monitor_mask.load(Ordering::Relaxed) & (1u64 << id) != 0
     }
 
     fn set_monitor(&self, id: u32, on: bool) {
-        if id == 0 || id >= 32 {
+        if id == 0 || id >= 64 {
             return;
         }
-        let bit = 1u32 << id;
+        let bit = 1u64 << id;
         let mask = self.monitor_mask.load(Ordering::Relaxed);
         let mask = if on { mask | bit } else { mask & !bit };
         self.monitor_mask.store(mask, Ordering::Relaxed);
@@ -2194,14 +2208,14 @@ impl StudioApp {
             }
         }
         let old_mask = self.monitor_mask.load(Ordering::Relaxed);
-        let mut new_mask = 0u32;
-        for id in 1..32u32 {
-            if old_mask & (1u32 << id) == 0 {
+        let mut new_mask = 0u64;
+        for id in 1..64u32 {
+            if old_mask & (1u64 << id) == 0 {
                 continue;
             }
             let mapped = map.get(&id).copied().unwrap_or(id);
-            if mapped != removed && mapped < 32 {
-                new_mask |= 1u32 << mapped;
+            if mapped != removed && mapped < 64 {
+                new_mask |= 1u64 << mapped;
             }
         }
         self.monitor_mask.store(new_mask, Ordering::Relaxed);
@@ -2392,15 +2406,15 @@ impl StudioApp {
         }
         self.preset_name = preset.name.clone();
         let mut configs = Vec::with_capacity(preset.channels.len());
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         self.initial_decode.clear();
         for (index, saved) in preset.channels.iter().enumerate() {
             let mut config = saved.config();
             // Dense CH1..CHn numbering; the fleet is rebuilt below so no
             // old id-keyed state survives the swap.
             config.id = (index + 1) as u32;
-            if config.id < 32 && preset.monitored.get(index).copied().unwrap_or(false) {
-                mask |= 1 << config.id;
+            if config.id < 64 && preset.monitored.get(index).copied().unwrap_or(false) {
+                mask |= 1u64 << config.id;
             }
             self.initial_decode.insert(config.id, saved.decode_config());
             configs.push(config);
@@ -2418,7 +2432,7 @@ impl StudioApp {
         if mask == 0 && preset.monitored.is_empty() {
             // Presets saved before multi-channel monitoring listened to the
             // first decoder.
-            mask = 1u32.checked_shl(configs[0].id).unwrap_or(0);
+            mask = 1u64.checked_shl(configs[0].id).unwrap_or(0);
         }
         let rate_changed = preset.sample_rate > 0.0
             && (self.radio_cfg.sample_rate - preset.sample_rate).abs() > 1.0;
@@ -20323,18 +20337,18 @@ fn channel_filter_matches(selected: Option<u32>, channel_id: u32) -> bool {
 
 /// Keep the audible-channel mask for channels that still exist; when none of
 /// the preferred IDs survive, default to the first channel.
-fn monitor_mask_for(ids: &[u32], preferred: u32) -> u32 {
+fn monitor_mask_for(ids: &[u32], preferred: u64) -> u64 {
     let valid = ids
         .iter()
-        .filter(|id| **id < 32)
-        .fold(0u32, |mask, id| mask | (1u32 << id));
+        .filter(|id| **id < 64)
+        .fold(0u64, |mask, id| mask | (1u64 << id));
     let kept = preferred & valid;
     if kept != 0 {
         kept
     } else {
         ids.first()
-            .filter(|id| **id < 32)
-            .map(|id| 1u32 << id)
+            .filter(|id| **id < 64)
+            .map(|id| 1u64 << id)
             .unwrap_or(0)
     }
 }
@@ -20697,7 +20711,9 @@ fn save_config(app: &StudioApp) {
         rows_per_second: app.dsp_cfg.rows_per_second,
         map_view: app.map_view,
         active_channel: Some(app.active_channel),
-        monitored_channels: (1..32).filter(|id| app.monitored(*id)).collect(),
+        monitored_channels: (1..=MAX_DECODERS as u32)
+            .filter(|id| app.monitored(*id))
+            .collect(),
         feed_filter: app.filter.clone(),
         feed_kind: feed_kind_key(app.feed_kind),
         feed_channel: app.feed_channel,

@@ -3,7 +3,7 @@
 //! tuned anywhere inside the visible band.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crate::audio::{
 };
 use crate::avsync::ProgramTimeline;
 use crate::mpx::StereoMpxDecoder;
+use crate::monitor_mixer::{MonitorFeed, ScheduledDvbAudio};
 use crate::radio::RadioStatus;
 use crate::radio::DropTracker;
 use crate::radio::ring::read_iq_complex;
@@ -174,12 +175,18 @@ pub struct DspSinks {
     pub monitor_paused: Arc<AtomicBool>,
     /// Bit mask of the channels feeding the sound card; several decoders can
     /// be listened to at once and are mixed in the engine.
-    pub monitor_mask: Arc<AtomicU32>,
+    pub monitor_mask: Arc<AtomicU64>,
     /// Synthesized digital-voice PCM (8 kHz mono) waiting to be mixed into
     /// the monitor output.
     pub voice_audio: Arc<Mutex<VecDeque<f32>>>,
     /// Decoder-produced 48 kHz stereo audio (DAB/DAB+), tagged with channel id.
     pub hifi_audio: Option<HifiAudioQueue>,
+    /// Central mixer feed for this radio.  When `None` (unit tests/simple
+    /// pipelines) the engine mixes and writes directly to `monitor`.
+    pub mixer_feed: Option<Arc<MonitorFeed>>,
+    /// When false, skip spectrum/waterfall FFT work for a radio whose view
+    /// is not currently displayed.  Decoding and monitoring continue.
+    pub display_active: Option<Arc<AtomicBool>>,
     /// Raw IQ recorder, when armed.
     pub recorder: Arc<Mutex<crate::radio::RecorderControl>>,
 }
@@ -454,7 +461,7 @@ struct Engine {
     /// 8 kHz vocoder output to the 48 kHz monitor rate.
     voice_resampler: CubicResampler,
     /// Per-block monitor selection and mix gain, set by `process`.
-    monitor_mask: u32,
+    monitor_mask: u64,
     monitor_scale: f32,
     /// Current limiter gain for the monitor mix (1.0 = no reduction).
     limiter_gain: f32,
@@ -616,6 +623,11 @@ impl Engine {
         };
 
         // ---- spectrum + waterfall -------------------------------------
+        let display_active = sinks
+            .display_active
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::Relaxed));
+        if display_active {
         if self.fft_size != cfg.fft_size || (self.fft_rate - rate).abs() > 1.0 {
             self.fft_size = cfg.fft_size.clamp(256, 65536).next_power_of_two();
             self.fft_rate = rate;
@@ -684,6 +696,10 @@ impl Engine {
             self.pending.clear();
         }
 
+        } else {
+            self.pending.clear();
+        }
+
         // ---- channels ---------------------------------------------------
         // When several channels share a narrow part of a wideband capture,
         // decimate the whole band once (halfband cascade) and channelize from
@@ -707,7 +723,7 @@ impl Engine {
         let monitored = cfg
             .channels
             .iter()
-            .filter(|c| c.enabled && monitor_mask & (1 << c.id) != 0)
+            .filter(|c| c.enabled && monitor_mask & (1u64 << c.id) != 0)
             .count()
             .max(1) as f32;
         self.monitor_mask = monitor_mask;
@@ -753,10 +769,10 @@ impl Engine {
             let mut arrival_sampled = false;
             for chunk in chunks {
                 let channel_id = chunk.channel_id;
-                if channel_id == 0 || channel_id >= 32 {
+                if channel_id == 0 || channel_id >= 64 {
                     continue;
                 }
-                if monitor_mask & (1 << channel_id) == 0 {
+                if monitor_mask & (1u64 << channel_id) == 0 {
                     continue;
                 }
                 if let (Some(timeline), Some(pts)) = (chunk.timeline, chunk.pts) {
@@ -767,6 +783,23 @@ impl Engine {
                         arrival_sampled = true;
                         let written = sinks.monitor.read().written_frames();
                         timeline.note_audio_arrival(pts, written, Instant::now());
+                    }
+                    if let Some(feed) = &sinks.mixer_feed {
+                        let volume = cfg
+                            .channels
+                            .iter()
+                            .find(|c| c.id == channel_id && c.enabled)
+                            .map(|c| c.monitor_volume.clamp(0.0, 2.0))
+                            .unwrap_or(1.0);
+                        feed.schedule_dvb(ScheduledDvbAudio {
+                            channel_id,
+                            timeline,
+                            timeline_generation: chunk.timeline_generation,
+                            pts: Some(pts),
+                            samples: chunk.samples,
+                            gain: volume * self.monitor_scale,
+                        });
+                        continue;
                     }
                     self.dvb_pending.push_back(PendingDvbAudio {
                         channel_id,
@@ -831,132 +864,200 @@ impl Engine {
                 self.monitor_mix_right[index] += sample;
             }
         }
-        // ---- DVB-T PTS-scheduled audio placement ---------------------------
-        let now = Instant::now();
-        let mask = sinks.monitor_mask.load(Ordering::Relaxed);
-        let channel_monitored = |id: u32| id != 0 && id < 32 && mask & (1 << id) != 0;
-        self.dvb_pending.retain(|p| {
-            p.timeline.is_audio_expected()
-                && p.timeline.generation() == p.timeline_generation
-                && channel_monitored(p.channel_id)
-        });
-        if self.dvb_pending.is_empty() && self.dvb_active_until.is_some_and(|t| now >= t) {
-            self.dvb_active_until = None;
-        }
-        let dvb_active = self.dvb_active_until.is_some_and(|t| now < t)
-            || !self.dvb_pending.is_empty();
-        let mut placements: Vec<(Arc<ProgramTimeline>, u64, u64, u64, u64)> = Vec::new();
-        let mut block_start = 0u64;
-        let mut will_push = !self.monitor_mix_left.is_empty();
-        if dvb_active {
-            let expected =
-                ((iq.len() as f64) * AUDIO_RATE / rate.max(1.0)).round() as usize;
-            let bus = sinks.monitor.read().clone();
-            let free = bus.free();
-            // With an analog/base mix present its length already tracks the
-            // real-time block; otherwise push a capture-sized heartbeat block
-            // so the timeline keeps advancing through silence between chunks.
-            // Never ask for more than the ring can take: at low IQ rates a
-            // single DSP block can exceed the ring capacity, and waiting for
-            // that much free space would deadlock the frame clock.
-            let target_len = if self.monitor_mix_left.is_empty() {
-                expected.max(1).min(free.max(1))
-            } else {
-                self.monitor_mix_left.len()
-            };
-            if target_len <= free {
-                if self.monitor_mix_left.len() < target_len {
-                    self.monitor_mix_left.resize(target_len, 0.0);
-                    self.monitor_mix_right.resize(target_len, 0.0);
-                }
-                block_start = bus.written_frames();
-                let block_start_i = block_start as i64;
-                let block_end = block_start_i + target_len as i64;
-                while let Some(mut front) = self.dvb_pending.pop_front() {
-                    let Some(pts) = front.pts else {
-                        continue;
-                    };
-                    let remaining = front.remaining_frames();
-                    if remaining == 0 {
-                        continue;
+        if let Some(feed) = sinks.mixer_feed.clone() {
+            // Feed path: the central mixer owns the monitor bus and schedules
+            // DVB PTS-tagged audio on the final output timeline.  This engine
+            // only submits its per-radio analog/voice/untimed-hifi mix.
+            if !self.monitor_mix_left.is_empty() {
+                limit_stereo_mix(
+                    &mut self.monitor_mix_left,
+                    &mut self.monitor_mix_right,
+                    &mut self.limiter_gain,
+                );
+                feed.push_stereo(&self.monitor_mix_left, &self.monitor_mix_right);
+            }
+        } else {
+            // ---- DVB-T PTS-scheduled audio placement ---------------------------
+            let now = Instant::now();
+            let mask = sinks.monitor_mask.load(Ordering::Relaxed);
+            let channel_monitored = |id: u32| id != 0 && id < 64 && mask & (1u64 << id) != 0;
+            self.dvb_pending.retain(|p| {
+                p.timeline.is_audio_expected()
+                    && p.timeline.generation() == p.timeline_generation
+                    && channel_monitored(p.channel_id)
+            });
+            if self.dvb_pending.is_empty() && self.dvb_active_until.is_some_and(|t| now >= t) {
+                self.dvb_active_until = None;
+            }
+            let dvb_active = self.dvb_active_until.is_some_and(|t| now < t)
+                || !self.dvb_pending.is_empty();
+            let mut placements: Vec<(Arc<ProgramTimeline>, u64, u64, u64, u64)> = Vec::new();
+            let mut local_ends: Vec<(Arc<ProgramTimeline>, i64)> = Vec::new();
+            let mut block_start = 0u64;
+            let mut will_push = !self.monitor_mix_left.is_empty();
+            if dvb_active {
+                let expected =
+                    ((iq.len() as f64) * AUDIO_RATE / rate.max(1.0)).round() as usize;
+                let bus = sinks.monitor.read().clone();
+                let free = bus.free();
+                // With an analog/base mix present its length already tracks the
+                // real-time block; otherwise push a capture-sized heartbeat block
+                // so the timeline keeps advancing through silence between chunks.
+                // Never ask for more than the ring can take: at low IQ rates a
+                // single DSP block can exceed the ring capacity, and waiting for
+                // that much free space would deadlock the frame clock.
+                let target_len = if self.monitor_mix_left.is_empty() {
+                    expected.max(1).min(free.max(1))
+                } else {
+                    self.monitor_mix_left.len()
+                };
+                if target_len <= free {
+                    if self.monitor_mix_left.len() < target_len {
+                        self.monitor_mix_left.resize(target_len, 0.0);
+                        self.monitor_mix_right.resize(target_len, 0.0);
                     }
-                    let target = front.timeline.audio_target_frame(pts, block_start, now);
-                    if target >= block_end {
-                        self.dvb_pending.push_front(front);
-                        break;
-                    }
-                    let (skip, offset, start_frame) = if target < block_start_i {
-                        let skip = (block_start_i - target) as usize;
-                        if skip >= remaining {
+                    block_start = bus.written_frames();
+                    let block_start_i = block_start as i64;
+                    let block_end = block_start_i + target_len as i64;
+                    while let Some(mut front) = self.dvb_pending.pop_front() {
+                        let Some(pts) = front.pts else {
+                            continue;
+                        };
+                        let remaining = front.remaining_frames();
+                        if remaining == 0 {
                             continue;
                         }
-                        (skip, 0usize, block_start)
-                    } else {
-                        (0usize, (target - block_start_i) as usize, target as u64)
-                    };
-                    let take = (remaining - skip).min(target_len - offset);
-                    if take == 0 {
-                        self.dvb_pending.push_front(front);
-                        break;
-                    }
-                    let gain = cfg
-                        .channels
-                        .iter()
-                        .find(|c| c.id == front.channel_id && c.enabled)
-                        .map(|c| c.monitor_volume.clamp(0.0, 2.0))
-                        .unwrap_or(1.0)
-                        * self.monitor_scale
-                        * if monitor_enabled { 1.0 } else { 0.0 };
-                    {
-                        let slice = front.sample_slice(skip, take);
-                        for i in 0..take {
-                            self.monitor_mix_left[offset + i] += slice[2 * i] * gain;
-                            self.monitor_mix_right[offset + i] += slice[2 * i + 1] * gain;
+                        let timeline = front.timeline.clone();
+                        let base_end = timeline.audio_last_end_frame().map(|e| e as i64);
+                        let local_end = local_ends
+                            .iter()
+                            .find(|(t, _)| Arc::ptr_eq(t, &timeline))
+                            .map(|(_, e)| *e);
+                        let last_end = match (base_end, local_end) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        let mut target = timeline.audio_target_frame(pts, block_start, now);
+                        // Trim a predicted overlap from this chunk head before
+                        // mixing (avoids double-adding samples already in the
+                        // block) and smoothly bridge the resulting step.
+                        let mut overlap_skip = 0usize;
+                        if let Some(end) = last_end
+                            && target < end
+                        {
+                            let overlap = (end - target) as usize;
+                            if overlap >= remaining {
+                                continue;
+                            }
+                            overlap_skip = overlap;
+                            target = end;
+                        }
+                        if target >= block_end {
+                            self.dvb_pending.push_front(front);
+                            break;
+                        }
+                        let (late_skip, offset, start_frame) = if target < block_start_i {
+                            let late = (block_start_i - target) as usize;
+                            if overlap_skip + late >= remaining {
+                                continue;
+                            }
+                            (late, 0usize, block_start)
+                        } else {
+                            (0usize, (target - block_start_i) as usize, target as u64)
+                        };
+                        let skip = overlap_skip + late_skip;
+                        let take = (remaining - skip).min(target_len - offset);
+                        if take == 0 {
+                            self.dvb_pending.push_front(front);
+                            break;
+                        }
+                        let gain = cfg
+                            .channels
+                            .iter()
+                            .find(|c| c.id == front.channel_id && c.enabled)
+                            .map(|c| c.monitor_volume.clamp(0.0, 2.0))
+                            .unwrap_or(1.0)
+                            * self.monitor_scale
+                            * if monitor_enabled { 1.0 } else { 0.0 };
+                        {
+                            let slice = front.sample_slice(skip, take);
+                            let prev = if skip > 0 {
+                                timeline.last_audio_sample()
+                            } else {
+                                None
+                            };
+                            let fade = take.min(64);
+                            let (delta_l, delta_r) = prev
+                                .map(|(l, r)| (l - slice[0], r - slice[1]))
+                                .unwrap_or((0.0, 0.0));
+                            for i in 0..take {
+                                let mut sl = slice[2 * i];
+                                let mut sr = slice[2 * i + 1];
+                                if i < fade && prev.is_some() {
+                                    let w = 1.0 - i as f32 / fade.max(1) as f32;
+                                    sl += delta_l * w;
+                                    sr += delta_r * w;
+                                }
+                                self.monitor_mix_left[offset + i] += sl * gain;
+                                self.monitor_mix_right[offset + i] += sr * gain;
+                            }
+                            let last = (take - 1) * 2;
+                            timeline.note_last_audio_sample(slice[last], slice[last + 1]);
+                        }
+                        front.consume(skip + take);
+                        let placed_end = start_frame as i64 + take as i64;
+                        if let Some(entry) = local_ends
+                            .iter_mut()
+                            .find(|(t, _)| Arc::ptr_eq(t, &timeline))
+                        {
+                            entry.1 = entry.1.max(placed_end);
+                        } else {
+                            local_ends.push((timeline.clone(), placed_end));
+                        }
+                        placements.push((
+                            timeline,
+                            start_frame,
+                            pts,
+                            skip as u64,
+                            take as u64,
+                        ));
+                        if front.remaining_frames() > 0 {
+                            self.dvb_pending.push_front(front);
+                            break;
                         }
                     }
-                    let timeline = front.timeline.clone();
-                    front.consume(skip + take);
-                    placements.push((
-                        timeline,
-                        start_frame,
-                        pts,
-                        skip as u64,
-                        take as u64,
-                    ));
-                    if front.remaining_frames() > 0 {
-                        self.dvb_pending.push_front(front);
-                        break;
-                    }
+                    will_push = true;
                 }
-                will_push = true;
             }
-        }
-        if will_push && !self.monitor_mix_left.is_empty() {
-            // Summing several channels (and synthesized DV speech) can exceed
-            // full scale; limit the block before the sound card sees it.
-            limit_stereo_mix(
-                &mut self.monitor_mix_left,
-                &mut self.monitor_mix_right,
-                &mut self.limiter_gain,
-            );
-            let bus = sinks.monitor.read().clone();
-            let written = bus.push_stereo(&self.monitor_mix_left, &self.monitor_mix_right);
-            if !placements.is_empty() && written > 0 {
-                let committed_end = block_start.saturating_add(written as u64);
-                let recorded_at = Instant::now();
-                for (timeline, start_frame, raw_pts, skip, placed) in placements {
-                    if start_frame >= committed_end {
-                        continue;
-                    }
-                    let usable = (committed_end - start_frame).min(placed);
-                    if usable > 0 {
-                        timeline.record_audio(
-                            start_frame,
-                            raw_pts,
-                            skip,
-                            usable,
-                            recorded_at,
-                        );
+            if will_push && !self.monitor_mix_left.is_empty() {
+                // Summing several channels (and synthesized DV speech) can exceed
+                // full scale; limit the block before the sound card sees it.
+                limit_stereo_mix(
+                    &mut self.monitor_mix_left,
+                    &mut self.monitor_mix_right,
+                    &mut self.limiter_gain,
+                );
+                let bus = sinks.monitor.read().clone();
+                let written = bus.push_stereo(&self.monitor_mix_left, &self.monitor_mix_right);
+                if !placements.is_empty() && written > 0 {
+                    let committed_end = block_start.saturating_add(written as u64);
+                    let recorded_at = Instant::now();
+                    for (timeline, start_frame, raw_pts, skip, placed) in placements {
+                        if start_frame >= committed_end {
+                            continue;
+                        }
+                        let usable = (committed_end - start_frame).min(placed);
+                        if usable > 0 {
+                            timeline.record_audio(
+                                start_frame,
+                                raw_pts,
+                                skip,
+                                usable,
+                                recorded_at,
+                            );
+                        }
                     }
                 }
             }
@@ -1164,7 +1265,7 @@ impl Engine {
                 sink.metrics.stereo_locked.store(false, Ordering::Relaxed);
             }
         }
-        let watched = monitor_mask & (1 << sink.id) != 0;
+        let watched = monitor_mask & (1u64 << sink.id) != 0;
         let local_display_noise =
             self.cached_local_noise(sink.id, center_hz + channel.offset_hz, channel.bandwidth_hz);
         let display_bin_hz = if self.spectrum_rate > 0.0 && !self.spectrum_power.is_empty() {
@@ -4003,9 +4104,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(true)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(1 << 1)),
+            monitor_mask: Arc::new(AtomicU64::new(1u64 << 1)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: None,
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
         engine.process(&iq, RATE, 1_000_000.0, &sinks, &spectrum);
@@ -4193,9 +4296,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(true)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(1 << 1)),
+            monitor_mask: Arc::new(AtomicU64::new(1u64 << 1)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: Some(hifi.clone()),
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
         let timeline = ProgramTimeline::new(7, None);
@@ -4255,9 +4360,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(false)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(1 << 1)),
+            monitor_mask: Arc::new(AtomicU64::new(1u64 << 1)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: Some(hifi.clone()),
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
         let timeline = ProgramTimeline::new(7, None);
@@ -4307,9 +4414,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(true)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(1 << 1)),
+            monitor_mask: Arc::new(AtomicU64::new(1u64 << 1)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: Some(hifi.clone()),
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
         let iq = vec![Complex32::new(0.0, 0.0); 64];
@@ -4427,9 +4536,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(false)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(0)),
+            monitor_mask: Arc::new(AtomicU64::new(0)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: None,
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
 
@@ -4550,9 +4661,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(false)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(0)),
+            monitor_mask: Arc::new(AtomicU64::new(0)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: None,
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
         let tone = |seconds: f64, base: usize| -> Vec<Complex32> {
@@ -4643,9 +4756,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(false)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(0)),
+            monitor_mask: Arc::new(AtomicU64::new(0)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: None,
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
         let tone = |seconds: f64, base: usize| -> Vec<Complex32> {
@@ -4739,9 +4854,11 @@ mod tests {
             monitor,
             monitor_enabled: Arc::new(AtomicBool::new(false)),
             monitor_paused: Arc::new(AtomicBool::new(false)),
-            monitor_mask: Arc::new(AtomicU32::new(0)),
+            monitor_mask: Arc::new(AtomicU64::new(0)),
             voice_audio: Arc::new(Mutex::new(VecDeque::new())),
             hifi_audio: None,
+            mixer_feed: None,
+            display_active: None,
             recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
         };
         let chunk: Vec<Complex32> = (0..1024)

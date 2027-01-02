@@ -11,6 +11,7 @@ pub mod avsync;
 pub mod decode;
 pub mod dsp;
 pub mod kiss_monitor;
+pub mod monitor_mixer;
 pub mod mpx;
 pub mod multiscreen;
 pub mod radio;

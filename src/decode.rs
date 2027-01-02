@@ -9984,12 +9984,12 @@ pub fn spawn_iq(
                     DecodeMode::Dvbt => IqEngine::DvbT(DvbTEngine::new(
                         dvbt_hub
                             .clone()
-                            .unwrap_or_else(|| DvbTHub::new(0, Arc::new(AtomicU32::new(0)))),
+                            .unwrap_or_else(|| DvbTHub::new(0, Arc::new(AtomicU64::new(0)))),
                     )),
                     DecodeMode::Dvbt2 => IqEngine::DvbT2(DvbTEngine::new_t2(
                         dvbt_hub
                             .clone()
-                            .unwrap_or_else(|| DvbTHub::new(0, Arc::new(AtomicU32::new(0)))),
+                            .unwrap_or_else(|| DvbTHub::new(0, Arc::new(AtomicU64::new(0)))),
                     )),
                     DecodeMode::Tetra => IqEngine::Tetra(TetraEngine::new()),
                     DecodeMode::Vor => IqEngine::Vor(VorEngine::new()),
@@ -16391,7 +16391,7 @@ mod tests {
     }
 
     fn test_dvb_engine(program: u16, monitored: bool) -> (DvbTEngine, Arc<DvbTHub>) {
-        let mask = Arc::new(AtomicU32::new(if monitored { 1u32 << 1 } else { 0 }));
+        let mask = Arc::new(AtomicU64::new(if monitored { 1u64 << 1 } else { 0 }));
         let hub = DvbTHub::new(1, mask);
         hub.update_services(&[wavecore::ts::ServiceInfo {
             program_number: program,
@@ -16449,7 +16449,7 @@ mod tests {
         };
         let file = std::fs::File::open(&path).expect("open dvbt test iq");
         let mut reader = std::io::BufReader::new(file);
-        let mask = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mask = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let hub = DvbTHub::new(1, mask);
         hub.set_video_active(true);
         let mut engine = DvbTEngine::new(hub.clone());
@@ -16530,7 +16530,7 @@ mod tests {
         };
         let file = std::fs::File::open(&path).expect("open dvbt2 test iq");
         let mut reader = std::io::BufReader::new(file);
-        let mask = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mask = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let hub = DvbTHub::new(1, mask);
         hub.set_video_active(true);
         let mut engine = DvbTEngine::new_t2(hub.clone());
@@ -16613,7 +16613,7 @@ mod tests {
             ..Default::default()
         };
         let (tx, rx) = std::sync::mpsc::sync_channel::<IqBlock>(16);
-        let mask = Arc::new(AtomicU32::new(0));
+        let mask = Arc::new(AtomicU64::new(0));
         let hub = DvbTHub::new(1, mask);
         let (events, _evrx) = std::sync::mpsc::channel();
         let mut handle = spawn_iq(

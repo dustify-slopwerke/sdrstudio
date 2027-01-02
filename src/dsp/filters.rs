@@ -310,6 +310,12 @@ impl CubicResampler {
         self.output_rate
     }
 
+    /// Adjust the input-samples-per-output-sample step for adaptive clock
+    /// drift correction without resetting filter state.
+    pub fn set_step(&mut self, step: f64) {
+        self.step = step.clamp(0.5, 2.0);
+    }
+
     pub fn input_rate(&self) -> f64 {
         self.input_rate
     }
