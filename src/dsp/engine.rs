@@ -23,6 +23,7 @@ use crate::audio::{
 use crate::avsync::ProgramTimeline;
 use crate::mpx::StereoMpxDecoder;
 use crate::radio::RadioStatus;
+use crate::radio::DropTracker;
 use crate::radio::ring::read_iq_complex;
 use crate::rds::{RdsData, RdsStreamDecoder};
 
@@ -255,6 +256,7 @@ pub fn spawn(
     let waterfall = sinks.waterfall.clone();
     let thread_spectrum = spectrum.clone();
     let thread_waterfall = waterfall.clone();
+    let drop_tracker = radio.drop_tracker.clone();
 
     let join = std::thread::Builder::new()
         .name("dsp".into())
@@ -262,9 +264,10 @@ pub fn spawn(
             let mut engine = Engine::new(thread_config, thread_waterfall);
             let mut iq = Vec::with_capacity(262_144);
             let mut idle = 0u32;
+            let mut consumed_pairs = 0u64;
             while !thread_stop.load(Ordering::Relaxed) {
                 let rate = radio.rate().max(1.0);
-                engine.sync_dropped(radio.dropped_samples());
+                apply_drops_up_to(&mut engine, consumed_pairs, &drop_tracker);
                 let pairs = read_iq_complex(&mut consumer, &mut iq, 131_072);
                 if pairs == 0 {
                     idle += 1;
@@ -278,20 +281,42 @@ pub fn spawn(
                 }
                 idle = 0;
                 sinks.recorder.lock().write(&iq);
-                engine.process(&iq, rate, radio.center(), &sinks, &thread_spectrum);
+                let block_start = consumed_pairs;
+                consumed_pairs += pairs as u64;
+                process_iq_block(
+                    &mut engine,
+                    &iq,
+                    block_start,
+                    &drop_tracker,
+                    rate,
+                    radio.center(),
+                    &sinks,
+                    &thread_spectrum,
+                );
             }
             // Drain IQ still buffered in the ring so a fast stop (or a slow
             // CPU where the DSP fell behind file playback) does not truncate
             // the tail of the audio/decoder stream.
             loop {
                 let rate = radio.rate().max(1.0);
-                engine.sync_dropped(radio.dropped_samples());
+                apply_drops_up_to(&mut engine, consumed_pairs, &drop_tracker);
                 let pairs = read_iq_complex(&mut consumer, &mut iq, 131_072);
                 if pairs == 0 {
                     break;
                 }
                 sinks.recorder.lock().write(&iq);
-                engine.process(&iq, rate, radio.center(), &sinks, &thread_spectrum);
+                let block_start = consumed_pairs;
+                consumed_pairs += pairs as u64;
+                process_iq_block(
+                    &mut engine,
+                    &iq,
+                    block_start,
+                    &drop_tracker,
+                    rate,
+                    radio.center(),
+                    &sinks,
+                    &thread_spectrum,
+                );
             }
             engine.flush(&sinks);
         })
@@ -303,6 +328,69 @@ pub fn spawn(
         config,
         stop,
         thread: Some(join),
+    }
+}
+
+/// Insert every recorded drop whose position the consumer has reached as a
+/// gap before the next block.
+fn apply_drops_up_to(engine: &mut Engine, pos: u64, tracker: &DropTracker) {
+    while let Some((mark, pairs)) = tracker.peek() {
+        if mark <= pos {
+            tracker.pop();
+            engine.apply_drop(pairs);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Process one freshly read IQ block, splitting it at any recorded drop
+/// positions so each discontinuity lands at the exact sample where the ring
+/// overflowed (not at the start of the buffered pre-drop block).
+#[allow(clippy::too_many_arguments)]
+fn process_iq_block(
+    engine: &mut Engine,
+    iq: &[Complex32],
+    block_start: u64,
+    tracker: &DropTracker,
+    rate: f64,
+    center_hz: f64,
+    sinks: &DspSinks,
+    spectrum: &Arc<Mutex<SpectrumSnapshot>>,
+) {
+    if iq.is_empty() {
+        return;
+    }
+    let block_end = block_start + iq.len() as u64;
+    apply_drops_up_to(engine, block_start, tracker);
+    let mut offset = 0usize;
+    loop {
+        let Some((mark, first_pairs)) = tracker.peek() else {
+            break;
+        };
+        if mark >= block_end {
+            break;
+        }
+        // Marks at or before `block_start` were consumed above.
+        let split = (mark.saturating_sub(block_start)) as usize;
+        if split > offset {
+            engine.process(&iq[offset..split], rate, center_hz, sinks, spectrum);
+            offset = split;
+        }
+        tracker.pop();
+        let mut total = first_pairs;
+        while let Some((next_mark, next_pairs)) = tracker.peek() {
+            if next_mark == mark {
+                tracker.pop();
+                total = total.saturating_add(next_pairs);
+            } else {
+                break;
+            }
+        }
+        engine.apply_drop(total);
+    }
+    if offset < iq.len() {
+        engine.process(&iq[offset..], rate, center_hz, sinks, spectrum);
     }
 }
 
@@ -380,6 +468,10 @@ struct Engine {
     /// timelines.
     dropped_observed: u64,
     pending_drop_pairs: u64,
+    /// Fractional audio-frame remainder from dropped chunks smaller than
+    /// one 48 kHz sample, carried into the next drop so repeated tiny losses
+    /// accumulate instead of rounding away.
+    drop_audio_remainder: f64,
 }
 
 /// One decoded DVB audio chunk being placed on the monitor output timeline.
@@ -436,6 +528,9 @@ struct ChannelRuntime {
     audio_scratch: Vec<f32>,
     audio_written: u64,
     iq_written: u64,
+    /// Fractional IQ-sample remainder from dropped chunks smaller than one
+    /// channel baseband sample.
+    drop_iq_remainder: f64,
     monitor_hold: Option<Instant>,
     monitor_gain: f32,
     ema: MetricsEma,
@@ -475,6 +570,7 @@ impl Engine {
             dvb_active_until: None,
             dropped_observed: 0,
             pending_drop_pairs: 0,
+            drop_audio_remainder: 0.0,
         }
     }
 
@@ -485,11 +581,17 @@ impl Engine {
     /// the baseline without discarding already-applied gaps.
     pub(crate) fn sync_dropped(&mut self, total_dropped_pairs: u64) {
         if total_dropped_pairs >= self.dropped_observed {
-            self.pending_drop_pairs = self
-                .pending_drop_pairs
-                .saturating_add(total_dropped_pairs - self.dropped_observed);
+            self.apply_drop(total_dropped_pairs - self.dropped_observed);
         }
         self.dropped_observed = total_dropped_pairs;
+    }
+
+    /// Queue a lost-IQ gap of `pairs` hardware samples to be inserted before
+    /// the next block processed.
+    pub(crate) fn apply_drop(&mut self, pairs: u64) {
+        if pairs > 0 {
+            self.pending_drop_pairs = self.pending_drop_pairs.saturating_add(pairs);
+        }
     }
 
     fn process(
@@ -504,7 +606,11 @@ impl Engine {
         self.last_center_hz = center_hz;
         let pending_drop_pairs = std::mem::take(&mut self.pending_drop_pairs);
         let drop_gap_samples = if pending_drop_pairs > 0 && rate > 0.0 {
-            ((pending_drop_pairs as f64) * AUDIO_RATE / rate).round() as u64
+            let exact =
+                pending_drop_pairs as f64 * AUDIO_RATE / rate + self.drop_audio_remainder;
+            let rounded = exact.round().max(0.0);
+            self.drop_audio_remainder = exact - rounded;
+            rounded as u64
         } else {
             0
         };
@@ -615,6 +721,7 @@ impl Engine {
             self.process_channel(
                 channel_iq,
                 channel_rate,
+                rate,
                 cfg.center_hz,
                 channel,
                 sink,
@@ -948,10 +1055,12 @@ impl Engine {
         value
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_channel(
         &mut self,
         iq: &[Complex32],
         rate: f64,
+        hardware_rate: f64,
         center_hz: f64,
         channel: &ChannelConfig,
         sink: &ChannelSinks,
@@ -991,6 +1100,7 @@ impl Engine {
                     audio_scratch: Vec::with_capacity(8_192),
                     audio_written: 0,
                     iq_written: 0,
+                    drop_iq_remainder: 0.0,
                     monitor_hold: None,
                     monitor_gain: 0.0,
                     ema: MetricsEma::default(),
@@ -1013,6 +1123,7 @@ impl Engine {
             rt.audio_acc.clear();
             rt.audio_written = 0;
             rt.iq_written = 0;
+            rt.drop_iq_remainder = 0.0;
             rt.monitor_hold = None;
             rt.monitor_gain = 0.0;
             rt.ema = MetricsEma::default();
@@ -1045,6 +1156,7 @@ impl Engine {
                 // every later decoder timestamp relative to the ring.  Only
                 // an IQ/mode change resets the IQ stream clock.
                 self.runtimes[index].iq_written = 0;
+                self.runtimes[index].drop_iq_remainder = 0.0;
                 *sink.metrics.rds.lock() = None;
                 store_f32(&sink.metrics.stereo_pilot, 0.0);
                 self.runtimes[index].last_rds = None;
@@ -1061,20 +1173,27 @@ impl Engine {
             0.0
         };
         let rt = &mut self.runtimes[index];
-        if drop_gap_samples > 0 {
-            // Flush the partial block before the discontinuity so the gap
-            // lands between whole AudioBlocks, then advance the timeline and
-            // the replay history by the lost duration.
-            if !rt.audio_acc.is_empty() {
-                let block = std::mem::take(&mut rt.audio_acc);
-                emit_audio_block(rt, sink, block, self.last_center_hz, channel.offset_hz);
+        if drop_gap_samples > 0 || (channel.iq && dropped_iq_pairs > 0 && hardware_rate > 0.0) {
+            if drop_gap_samples > 0 {
+                // Flush the partial block before the discontinuity so the gap
+                // lands between whole AudioBlocks, then advance the timeline
+                // and the replay history by the lost duration.
+                if !rt.audio_acc.is_empty() {
+                    let block = std::mem::take(&mut rt.audio_acc);
+                    emit_audio_block(rt, sink, block, self.last_center_hz, channel.offset_hz);
+                }
+                rt.audio_written = rt.audio_written.saturating_add(drop_gap_samples);
+                sink.history.lock().skip(drop_gap_samples);
             }
-            rt.audio_written = rt.audio_written.saturating_add(drop_gap_samples);
-            sink.history.lock().skip(drop_gap_samples);
-            if channel.iq && dropped_iq_pairs > 0 && rate > 0.0 {
-                let gap_iq =
-                    ((dropped_iq_pairs as f64) * rt.plan.intermediate_rate / rate).round() as u64;
-                rt.iq_written = rt.iq_written.saturating_add(gap_iq);
+            if channel.iq && dropped_iq_pairs > 0 && hardware_rate > 0.0 {
+                // Drops are counted at the hardware rate; the channel's IQ
+                // stream runs at its (possibly decimated) intermediate rate.
+                // Carry fractional remainders so repeated small drops add up.
+                let exact = dropped_iq_pairs as f64 * rt.plan.intermediate_rate / hardware_rate
+                    + rt.drop_iq_remainder;
+                let gap_iq = exact.round().max(0.0);
+                rt.drop_iq_remainder = exact - gap_iq;
+                rt.iq_written = rt.iq_written.saturating_add(gap_iq as u64);
             }
         }
         let channel_bin_hz = rt.plan.bin_hz();
@@ -4482,6 +4601,185 @@ mod tests {
             history.lock().written(),
             prev_end + engine.runtimes[0].audio_acc.len() as u64,
             "replay history must use the same gapped timeline"
+        );
+    }
+
+    #[test]
+    fn recorded_drop_splits_block_at_the_real_discontinuity() {
+        const RATE: f64 = 256_000.0;
+        let channel = ChannelConfig {
+            id: 1,
+            offset_hz: 0.0,
+            bandwidth_hz: 12_500.0,
+            audio_filter_hz: 4_500.0,
+            monitor_squelch: false,
+            ..Default::default()
+        };
+        let config = Arc::new(RwLock::new(DspConfig {
+            channels: vec![channel],
+            ..DspConfig::default()
+        }));
+        let waterfall = Arc::new(Mutex::new(WaterfallStore::new(2048, 512)));
+        let mut engine = Engine::new(config, waterfall.clone());
+        let spectrum = Arc::new(Mutex::new(SpectrumSnapshot::default()));
+        let (monitor, _consumer) = MonitorBus::new(96_000);
+        let monitor = Arc::new(RwLock::new(monitor));
+        let history = Arc::new(Mutex::new(AudioHistory::new(60.0, AUDIO_RATE)));
+        let (tx, rx) = mpsc::sync_channel(1024);
+        let channels = Arc::new(Mutex::new(vec![ChannelSinks {
+            id: 1,
+            metrics: Arc::new(ChannelMetrics::default()),
+            audio_tx: tx,
+            iq_tx: None,
+            history: history.clone(),
+            stereo_history: None,
+            snr_history: Arc::new(Mutex::new(SnrHistory::new(1_800))),
+            generation: 1,
+        }]));
+        let sinks = DspSinks {
+            spectrum: spectrum.clone(),
+            waterfall,
+            channels,
+            monitor,
+            monitor_enabled: Arc::new(AtomicBool::new(false)),
+            monitor_paused: Arc::new(AtomicBool::new(false)),
+            monitor_mask: Arc::new(AtomicU32::new(0)),
+            voice_audio: Arc::new(Mutex::new(VecDeque::new())),
+            hifi_audio: None,
+            recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
+        };
+        let tone = |seconds: f64, base: usize| -> Vec<Complex32> {
+            (0..(RATE * seconds) as usize)
+                .map(|i| {
+                    let ph = std::f64::consts::TAU * 1_000.0 * (base + i) as f64 / RATE;
+                    Complex32::new(ph.cos() as f32, ph.sin() as f32)
+                })
+                .collect()
+        };
+        let pre = tone(0.2, 0);
+        let post = tone(0.2, pre.len());
+        let pre_pairs = pre.len() as u64;
+        let mut combined = pre;
+        combined.extend(post);
+        let tracker = DropTracker::new();
+        let dropped_pairs = (RATE * 0.1) as u64;
+        tracker.record(pre_pairs, dropped_pairs);
+        process_iq_block(
+            &mut engine,
+            &combined,
+            0,
+            &tracker,
+            RATE,
+            100_000_000.0,
+            &sinks,
+            &spectrum,
+        );
+        let mut blocks = Vec::new();
+        while let Ok(block) = rx.try_recv() {
+            blocks.push(block);
+        }
+        assert!(blocks.len() >= 2, "expected blocks before and after the gap");
+        let expected_gap = AUDIO_RATE as u64 / 10; // 0.1 s at 48 kHz
+        let expected_pre = (pre_pairs as f64 * AUDIO_RATE / RATE).round() as u64;
+        let mut prev_end = 0u64;
+        let mut gap_found = None;
+        for block in &blocks {
+            if let Some(gap) = block.start_sample.checked_sub(prev_end)
+                && gap > 0
+            {
+                assert_eq!(gap, expected_gap, "gap size matches dropped duration");
+                gap_found = Some(prev_end);
+            }
+            prev_end = block.start_sample + block.samples.len() as u64;
+        }
+        let gap_at = gap_found.expect("expected a timeline gap");
+        let delta = gap_at.abs_diff(expected_pre);
+        assert!(
+            delta <= 500,
+            "gap landed at {gap_at}, expected near pre-drop audio length {expected_pre}"
+        );
+    }
+
+    #[test]
+    fn repeated_tiny_drops_accumulate_audio_gap() {
+        const RATE: f64 = 10_000_000.0;
+        let channel = ChannelConfig {
+            id: 1,
+            offset_hz: 0.0,
+            bandwidth_hz: 12_500.0,
+            audio_filter_hz: 4_500.0,
+            monitor_squelch: false,
+            ..Default::default()
+        };
+        let config = Arc::new(RwLock::new(DspConfig {
+            channels: vec![channel],
+            ..DspConfig::default()
+        }));
+        let waterfall = Arc::new(Mutex::new(WaterfallStore::new(2048, 512)));
+        let mut engine = Engine::new(config, waterfall.clone());
+        let spectrum = Arc::new(Mutex::new(SpectrumSnapshot::default()));
+        let (monitor, _consumer) = MonitorBus::new(96_000);
+        let monitor = Arc::new(RwLock::new(monitor));
+        let history = Arc::new(Mutex::new(AudioHistory::new(60.0, AUDIO_RATE)));
+        let (tx, rx) = mpsc::sync_channel(4096);
+        let channels = Arc::new(Mutex::new(vec![ChannelSinks {
+            id: 1,
+            metrics: Arc::new(ChannelMetrics::default()),
+            audio_tx: tx,
+            iq_tx: None,
+            history: history.clone(),
+            stereo_history: None,
+            snr_history: Arc::new(Mutex::new(SnrHistory::new(1_800))),
+            generation: 1,
+        }]));
+        let sinks = DspSinks {
+            spectrum: spectrum.clone(),
+            waterfall,
+            channels,
+            monitor,
+            monitor_enabled: Arc::new(AtomicBool::new(false)),
+            monitor_paused: Arc::new(AtomicBool::new(false)),
+            monitor_mask: Arc::new(AtomicU32::new(0)),
+            voice_audio: Arc::new(Mutex::new(VecDeque::new())),
+            hifi_audio: None,
+            recorder: Arc::new(Mutex::new(crate::radio::RecorderControl::default())),
+        };
+        let chunk: Vec<Complex32> = (0..1024)
+            .map(|i| {
+                let ph = std::f64::consts::TAU * 1_000.0 * i as f64 / RATE;
+                Complex32::new(ph.cos() as f32, ph.sin() as f32)
+            })
+            .collect();
+        // 50 hardware pairs per drop at 10 MS/s is 0.24 audio frames at
+        // 48 kHz: below half a sample, so naive rounding discards every drop.
+        // 500 drops must accumulate to 120 audio frames.
+        for _ in 0..500 {
+            engine.apply_drop(50);
+            engine.process(&chunk, RATE, 100_000_000.0, &sinks, &spectrum);
+        }
+        let mut blocks = Vec::new();
+        while let Ok(block) = rx.try_recv() {
+            blocks.push(block);
+        }
+        let mut gap_total = 0u64;
+        let mut prev_end = 0u64;
+        for block in &blocks {
+            if let Some(gap) = block.start_sample.checked_sub(prev_end) {
+                gap_total += gap;
+            }
+            prev_end = block.start_sample + block.samples.len() as u64;
+        }
+        let expected_gap = (500.0 * 50.0 * AUDIO_RATE / RATE).round() as u64;
+        assert_eq!(expected_gap, 120);
+        let delta = gap_total.abs_diff(expected_gap);
+        assert!(
+            delta <= 1,
+            "tiny drops accumulated to {gap_total} audio frames, expected {expected_gap}"
+        );
+        assert_eq!(
+            history.lock().written(),
+            engine.runtimes[0].audio_written + engine.runtimes[0].audio_acc.len() as u64,
+            "history timeline matches the accumulated gaps"
         );
     }
 }

@@ -148,7 +148,14 @@ static void ptsq_clear(VideoDecoder *d) {
     d->pts_len = 0;
 }
 
+static int64_t ptsq_pop(VideoDecoder *d);
+
 static void ptsq_push(VideoDecoder *d, int64_t pts) {
+    // Bound the queue: if the filter ever stops emitting frames (e.g. after
+    // an add failure or prolonged stall) old entries must not grow forever.
+    if (d->pts_len >= 4096) {
+        (void)ptsq_pop(d);
+    }
     if (d->pts_len == d->pts_cap) {
         int ncap = d->pts_cap ? d->pts_cap * 2 : 16;
         int64_t *nq = (int64_t *)calloc((size_t)ncap, sizeof(int64_t));
@@ -266,14 +273,20 @@ static void drain_frames(VideoDecoder *d) {
             }
             if (d->deint_mode == 2) {
                 int64_t pts = frame_pts(d->frame, d->last_pts);
-                ptsq_push(d, pts);
                 AVFrame *clone = av_frame_clone(d->frame);
                 if (clone) {
                     clone->pts = pts;
                     clone->best_effort_timestamp = pts;
-                    av_buffersrc_add_frame_flags(d->src, clone, AV_BUFFERSRC_FLAG_KEEP_REF);
+                    int rc = av_buffersrc_add_frame_flags(
+                        d->src, clone, AV_BUFFERSRC_FLAG_KEEP_REF);
                     av_frame_free(&clone);
-                    drain_filter(d);
+                    // Only track PTS for frames the filter actually accepted;
+                    // failed adds previously leaked queue entries until the
+                    // decoder was recreated on resync/restart.
+                    if (rc >= 0) {
+                        ptsq_push(d, pts);
+                        drain_filter(d);
+                    }
                 }
                 continue;
             }
@@ -314,6 +327,37 @@ VideoDecoder *video_decoder_new(int codec_kind) {
         return NULL;
     }
     return d;
+}
+
+// Flush buffered codec/parser/filter state and discard queued output frames
+// without reallocating the decoder.  Used for a live resync under load so
+// catching up does not repeatedly tear down and recreate libavcodec state.
+void video_decoder_reset(VideoDecoder *d) {
+    if (!d) return;
+    if (d->ctx) avcodec_flush_buffers(d->ctx);
+    if (d->parser) {
+        av_parser_close(d->parser);
+        d->parser = av_parser_init(d->codec->id);
+    }
+    if (d->frame) av_frame_unref(d->frame);
+    while (d->q_len > 0) {
+        free(d->queue[d->q_head].rgba);
+        d->queue[d->q_head].rgba = NULL;
+        d->q_head = (d->q_head + 1) % d->q_cap;
+        d->q_len--;
+    }
+    d->q_head = 0;
+    d->last_pts = AV_NOPTS_VALUE;
+#if HAVE_AVFILTER
+    if (d->graph) {
+        avfilter_graph_free(&d->graph);
+        d->src = NULL;
+        d->sink = NULL;
+        d->graph_ok = 0;
+    }
+    d->deint_mode = 0;
+    ptsq_clear(d);
+#endif
 }
 
 void video_decoder_free(VideoDecoder *d) {

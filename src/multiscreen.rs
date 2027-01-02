@@ -29,6 +29,14 @@ const MAX_QUEUED_FRAMES: usize = 64;
 /// while starving the rest of the application.
 const VIDEO_TS_QUEUE_PACKETS: usize = 8192;
 
+/// How long a programme (and the selected audio service) is retained when a
+/// reacquiring decoder publishes a partial or empty PSI snapshot.  Parsing a
+/// PAT/PMT cycle after reacquire takes a fraction of a second; without this
+/// grace period the selected programme was cleared permanently and audio
+/// never resumed until the radio was restarted.
+const PROGRAM_MISSING_GRACE: Duration = Duration::from_secs(3);
+const SELECTION_MISSING_GRACE: Duration = Duration::from_secs(3);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramVideo {
     pub pid: u16,
@@ -395,9 +403,11 @@ impl VideoWorker {
                     }
                     if resync_thread.swap(false, Ordering::AcqRel) {
                         // Fallen behind the live stream: discard queued
-                        // transport packets, rebuild the decoder and resume at
-                        // the next PES boundary.  Audio/DSP keep priority; the
-                        // tile resumes at the next decodable frame.
+                        // transport packets, flush the decoder and resume at
+                        // the next PES boundary.  Reset in place rather than
+                        // rebuilding libavcodec state: under sustained load a
+                        // fresh decoder delayed reaching the next IDR often
+                        // refilled the queue and resynced again.
                         for _ in 0..=VIDEO_TS_QUEUE_PACKETS.saturating_mul(2) {
                             if rx.try_recv().is_err() {
                                 break;
@@ -405,10 +415,7 @@ impl VideoWorker {
                         }
                         frame_thread.clear_pending();
                         extractor = PesExtractor::new();
-                        let Some(fresh) = VideoDecoder::new(codec) else {
-                            break;
-                        };
-                        decoder = fresh;
+                        decoder.reset();
                         last_pes_pts = None;
                         last_target = (0, 0);
                     }
@@ -522,6 +529,11 @@ pub struct DvbTHub {
     monitor_paused: Mutex<Option<Arc<AtomicBool>>>,
     selected_program: AtomicU16,
     programs: Mutex<Vec<DvbTProgram>>,
+    /// When a previously published programme disappeared from the PSI
+    /// snapshots (kept for [`PROGRAM_MISSING_GRACE`] across reacquires).
+    missing_since: Mutex<HashMap<u16, Instant>>,
+    /// When the selected programme disappeared from the published list.
+    selection_missing_since: Mutex<Option<Instant>>,
     /// Currently airing EIT programme name per programme number.
     epg: Mutex<BTreeMap<u16, String>>,
     frames: Mutex<BTreeMap<u16, Arc<TileFrame>>>,
@@ -559,6 +571,8 @@ impl DvbTHub {
             monitor_paused: Mutex::new(None),
             selected_program: AtomicU16::new(0),
             programs: Mutex::new(Vec::new()),
+            missing_since: Mutex::new(HashMap::new()),
+            selection_missing_since: Mutex::new(None),
             epg: Mutex::new(BTreeMap::new()),
             frames: Mutex::new(BTreeMap::new()),
             video: Mutex::new(VideoRoutes {
@@ -596,11 +610,22 @@ impl DvbTHub {
     }
 
     /// Shared presentation timeline for one programme (created on demand).
+    /// The timeline of the currently selected programme is armed for audio
+    /// scheduling as soon as it is created, so audio resumes after a stream
+    /// reset without waiting for the multiscreen viewport to repaint.
     pub fn timeline_for(&self, program: u16) -> Arc<ProgramTimeline> {
         let mut timelines = self.timelines.lock();
+        let selected = self.selected_program.load(Ordering::Relaxed);
         timelines
             .entry(program)
-            .or_insert_with(|| ProgramTimeline::new(program, Some(self.monitor_clock.clone())))
+            .or_insert_with(|| {
+                let timeline =
+                    ProgramTimeline::new(program, Some(self.monitor_clock.clone()));
+                if program != 0 && program == selected {
+                    timeline.set_audio_expected(true);
+                }
+                timeline
+            })
             .clone()
     }
 
@@ -612,16 +637,66 @@ impl DvbTHub {
     /// Publish a fresh PSI service snapshot from the decoder.  Returns true
     /// when the visible programme list changed.
     pub fn update_services(&self, services: &[ServiceInfo]) -> bool {
-        let new_programs = {
+        let now = Instant::now();
+        let fresh_programs = {
             let mut programs = programs_from_services(services);
             let epg = self.epg.lock();
             apply_epg(&mut programs, &epg);
             programs
         };
         let selected = self.selected_program.load(Ordering::Relaxed);
-        let selected_missing = selected != 0
-            && !new_programs.is_empty()
-            && !new_programs.iter().any(|p| p.program_number == selected);
+        let selected_in_fresh = selected == 0
+            || fresh_programs
+                .iter()
+                .any(|p| p.program_number == selected);
+        // A decoder that just reacquired (or a transient PSI gap) publishes a
+        // partial or empty snapshot before its PAT/PMT parser has seen every
+        // programme.  Retain known entries for a short grace period so tiles,
+        // video workers and the selected audio programme survive the
+        // transient instead of being torn down and lost until a restart.
+        let new_programs = {
+            let current = self.programs.lock().clone();
+            let fresh_numbers: std::collections::HashSet<u16> =
+                fresh_programs.iter().map(|p| p.program_number).collect();
+            let mut merged = fresh_programs;
+            let present: std::collections::HashSet<u16> =
+                merged.iter().map(|p| p.program_number).collect();
+            {
+                let mut missing = self.missing_since.lock();
+                missing.retain(|p, _| !fresh_numbers.contains(p));
+                for old in &current {
+                    if present.contains(&old.program_number) {
+                        continue;
+                    }
+                    let since = missing.entry(old.program_number).or_insert(now);
+                    if now.saturating_duration_since(*since) < PROGRAM_MISSING_GRACE {
+                        merged.push(old.clone());
+                    }
+                }
+                merged.sort_by_key(|p| (!p.is_video(), p.program_number));
+                let numbers: std::collections::HashSet<u16> =
+                    merged.iter().map(|p| p.program_number).collect();
+                missing.retain(|p, _| numbers.contains(p));
+            }
+            merged
+        };
+        if selected != 0 {
+            if selected_in_fresh {
+                *self.selection_missing_since.lock() = None;
+            } else {
+                let mut since = self.selection_missing_since.lock();
+                let start = *since.get_or_insert(now);
+                if now.saturating_duration_since(start) >= SELECTION_MISSING_GRACE {
+                    *since = None;
+                    self.selected_program.store(0, Ordering::Relaxed);
+                    if let Some(old) = self.timelines.lock().get(&selected) {
+                        old.set_audio_expected(false);
+                    }
+                }
+            }
+        } else {
+            *self.selection_missing_since.lock() = None;
+        }
         let changed = {
             let mut programs = self.programs.lock();
             if *programs == new_programs {
@@ -632,12 +707,6 @@ impl DvbTHub {
             }
         };
         if changed {
-            if selected_missing {
-                self.selected_program.store(0, Ordering::Relaxed);
-                if let Some(old) = self.timelines.lock().get(&selected) {
-                    old.set_audio_expected(false);
-                }
-            }
             let desired: BTreeMap<u16, (u16, Option<VideoCodec>)> = self
                 .programs
                 .lock()
@@ -687,6 +756,8 @@ impl DvbTHub {
     /// Clear programmes/status (retune or stream restart).
     pub fn reset_stream(&self) {
         self.programs.lock().clear();
+        self.missing_since.lock().clear();
+        *self.selection_missing_since.lock() = None;
         self.epg.lock().clear();
         self.frames.lock().clear();
         let stop_workers = {
@@ -710,6 +781,21 @@ impl DvbTHub {
         // Keep the selected programme across a transient stream reset so
         // audio resumes when the same multiplex is reacquired; update_services
         // clears it if the new multiplex does not contain that programme.
+    }
+
+    #[cfg(test)]
+    fn age_missing_for_test(&self) {
+        let grace = PROGRAM_MISSING_GRACE.max(SELECTION_MISSING_GRACE);
+        let past = Instant::now()
+            .checked_sub(grace + Duration::from_millis(10))
+            .unwrap_or_else(Instant::now);
+        for since in self.missing_since.lock().values_mut() {
+            *since = past;
+        }
+        let mut selection = self.selection_missing_since.lock();
+        if let Some(since) = selection.as_mut() {
+            *since = past;
+        }
     }
 
     /// Update lock status for the main UI panel.
@@ -817,6 +903,13 @@ impl DvbTHub {
             }
             if program != 0 {
                 self.timeline_for(program).reset(true);
+            }
+        } else if program != 0 {
+            // Selecting the already-selected programme again must re-arm a
+            // timeline whose audio schedule was lost across a reset.
+            let timeline = self.timeline_for(program);
+            if !timeline.is_audio_expected() {
+                timeline.reset(true);
             }
         }
     }
@@ -1262,5 +1355,101 @@ mod tests {
         assert_eq!(classify_video(0x1B), Some(VideoCodec::H264));
         assert_eq!(classify_video(0x24), None);
         assert_eq!(classify_video(0x10), None);
+    }
+
+    fn tv_service(program: u16) -> ServiceInfo {
+        svc(
+            program,
+            "TV",
+            vec![
+                StreamInfo {
+                    pid: 0x100 + program,
+                    stream_type: 0x1B,
+                    kind: StreamKind::Video,
+                    language: None,
+                },
+                StreamInfo {
+                    pid: 0x200 + program,
+                    stream_type: 0x0F,
+                    kind: StreamKind::Audio,
+                    language: Some("eng".to_owned()),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn reacquire_partial_snapshot_keeps_selection_and_audio_expected() {
+        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        assert!(hub.update_services(&[tv_service(20), tv_service(30)]));
+        hub.select_program(20);
+        let timeline = hub.timeline_for(20);
+        assert!(timeline.is_audio_expected());
+
+        // Decoder reset (dropped IQ / stream resync): hub state wiped but the
+        // selection and its armed timeline recover once PSI returns.
+        hub.reset_stream();
+        assert_eq!(hub.selected_program(), 20);
+        assert!(hub.timeline_for(20).is_audio_expected());
+
+        // The first PMT parsed after reacquire belongs to another programme,
+        // producing a partial non-empty list.  That must not clear the
+        // selection or disarm its audio timeline.
+        assert!(hub.update_services(&[tv_service(30)]));
+        assert_eq!(hub.selected_program(), 20);
+        assert!(hub.timeline_for(20).is_audio_expected());
+        // Once the selected programme's PMT is parsed again it reappears and
+        // the selection is still active.
+        assert!(hub.update_services(&[tv_service(20), tv_service(30)]));
+        assert_eq!(hub.selected_program(), 20);
+        assert!(hub.programs().iter().any(|p| p.program_number == 20));
+        assert!(hub.timeline_for(20).is_audio_expected());
+    }
+
+    #[test]
+    fn reacquire_without_reset_survives_empty_and_partial_snapshots() {
+        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        assert!(hub.update_services(&[tv_service(20), tv_service(30)]));
+        hub.select_program(20);
+        let timeline = hub.timeline_for(20);
+        let generation = timeline.generation();
+
+        // wavecore reacquire clears its TS parser without resetting the hub.
+        assert!(!hub.update_services(&[]));
+        assert_eq!(hub.selected_program(), 20);
+        assert!(timeline.is_audio_expected());
+        assert_eq!(hub.programs().len(), 2);
+        assert!(!hub.update_services(&[tv_service(30)]));
+        assert_eq!(hub.selected_program(), 20);
+        assert_eq!(timeline.generation(), generation);
+        assert!(timeline.is_audio_expected());
+    }
+
+    #[test]
+    fn selecting_same_programme_rearms_cleared_timeline() {
+        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        hub.select_program(20);
+        let timeline = hub.timeline_for(20);
+        timeline.set_audio_expected(false);
+        hub.select_program(20);
+        assert!(timeline.is_audio_expected());
+    }
+
+    #[test]
+    fn programme_and_selection_expire_after_grace() {
+        let hub = DvbTHub::new(1, Arc::new(AtomicU32::new(0)));
+        assert!(hub.update_services(&[tv_service(20), tv_service(30)]));
+        hub.select_program(20);
+        // First missing snapshot starts the grace timers.
+        assert!(!hub.update_services(&[tv_service(30)]));
+        assert_eq!(hub.selected_program(), 20);
+        hub.age_missing_for_test();
+        assert!(hub.update_services(&[tv_service(30)]));
+        assert_eq!(hub.selected_program(), 0);
+        assert!(
+            !hub.programs().iter().any(|p| p.program_number == 20),
+            "programme removed once the grace period expires"
+        );
+        assert!(!hub.timeline_for(20).is_audio_expected());
     }
 }

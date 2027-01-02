@@ -595,6 +595,11 @@ pub struct StreamSink {
     pub rate: AtomicU32,
     pub samples: AtomicU64,
     pub dropped: AtomicU64,
+    /// Cumulative IQ pairs successfully committed to the ring, in stream
+    /// order.  Drop markers are recorded against this position.
+    pub accepted_pairs: AtomicU64,
+    /// Ordered dropped-chunk positions for the DSP thread.
+    pub drop_tracker: Arc<super::DropTracker>,
     pub overflows: AtomicU32,
     /// True while the tuner reports an uncorrected power overload.
     pub overload_active: AtomicBool,
@@ -619,6 +624,8 @@ impl StreamSink {
             rate: AtomicU32::new(0),
             samples: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            accepted_pairs: AtomicU64::new(0),
+            drop_tracker: super::DropTracker::new(),
             overflows: AtomicU32::new(0),
             overload_active: AtomicBool::new(false),
             gain_db: AtomicU32::new(f32::NAN.to_bits()),
@@ -657,6 +664,8 @@ unsafe extern "C" fn stream_callback(
     let mut p = producer.lock();
     let Ok(mut chunk) = p.write_chunk_uninit(n * 2) else {
         sink.dropped.fetch_add(n as u64, Ordering::Relaxed);
+        sink.drop_tracker
+            .record(sink.accepted_pairs.load(Ordering::Relaxed), n as u64);
         return;
     };
     let (a, b) = chunk.as_mut_slices();
@@ -670,6 +679,7 @@ unsafe extern "C" fn stream_callback(
         index += 1;
     }
     unsafe { chunk.commit_all() };
+    sink.accepted_pairs.fetch_add(n as u64, Ordering::Relaxed);
 }
 
 unsafe extern "C" fn event_callback(

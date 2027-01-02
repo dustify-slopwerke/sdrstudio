@@ -51,6 +51,7 @@ mod imp {
             pts: *mut i64,
         ) -> i32;
         fn video_decoder_pop_done(dec: *mut c_void);
+        fn video_decoder_reset(dec: *mut c_void);
     }
 
     pub struct Backend {
@@ -81,6 +82,10 @@ mod imp {
             let pts = pts.map(|p| p as i64).unwrap_or(NO_PTS);
             let got = unsafe { video_decoder_feed(self.ptr, data.as_ptr(), len, pts) };
             got > 0
+        }
+
+        pub fn reset(&mut self) {
+            unsafe { video_decoder_reset(self.ptr) };
         }
 
         pub fn pop(&mut self) -> Option<DecodedFrame> {
@@ -123,6 +128,7 @@ mod imp {
             None
         }
         pub fn set_target(&mut self, _width: u32, _height: u32) {}
+        pub fn reset(&mut self) {}
         pub fn feed(&mut self, _data: &[u8], _pts: Option<u64>) -> bool {
             false
         }
@@ -168,5 +174,11 @@ impl VideoDecoder {
     /// Pop the next decoded frame in presentation order.
     pub fn pop_frame(&mut self) -> Option<DecodedFrame> {
         self.backend.pop()
+    }
+
+    /// Flush codec/parser/filter state and discarding pending output frames
+    /// for a live resync without reallocating the decoder.
+    pub fn reset(&mut self) {
+        self.backend.reset();
     }
 }

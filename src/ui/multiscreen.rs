@@ -281,7 +281,6 @@ fn refresh_textures(
         // monitored audio source, otherwise a free-running PTS clock.
         let timeline = hub.timeline_for(prog.program_number);
         let audio_live = hub.audio_timeline_live(prog.program_number);
-        timeline.set_audio_expected(audio_live);
         let now = Instant::now();
         let now_pts = timeline.now_pts(now, audio_live);
         let generation_now = timeline.generation();

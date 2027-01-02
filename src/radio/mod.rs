@@ -12,6 +12,7 @@ pub mod ring;
 pub mod rtlsdr;
 pub mod sdrplay;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -135,12 +136,48 @@ pub enum RadioCommand {
     Stop,
 }
 
+/// Ordered discontinuity markers for chunks dropped because the IQ ring was
+/// full.  `mark` is the cumulative count of accepted pairs before the gap and
+/// `pairs` is the lost duration at the hardware rate.  The DSP thread uses
+/// the mark to insert the gap at the exact point in the stream where samples
+/// were lost instead of at the start of the buffered pre-drop block.
+#[derive(Debug, Default)]
+pub struct DropTracker {
+    events: Mutex<VecDeque<(u64, u64)>>,
+}
+
+impl DropTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn record(&self, mark: u64, pairs: u64) {
+        if pairs > 0 {
+            self.events.lock().push_back((mark, pairs));
+        }
+    }
+
+    pub fn peek(&self) -> Option<(u64, u64)> {
+        self.events.lock().front().copied()
+    }
+
+    pub fn pop(&self) -> Option<(u64, u64)> {
+        self.events.lock().pop_front()
+    }
+
+    pub fn clear(&self) {
+        self.events.lock().clear();
+    }
+}
+
 /// Live counters shared by the radio thread, DSP thread and UI.
 pub struct RadioStatus {
     pub center_hz: AtomicU64,
     pub sample_rate: AtomicU64,
     pub samples: AtomicU64,
     pub dropped: AtomicU64,
+    /// Exact stream positions of dropped IQ chunks (see [`DropTracker`]).
+    pub drop_tracker: Arc<DropTracker>,
     pub overflows: AtomicU32,
     /// Set by the UI when the user clears the overload counter; the next
     /// status sync clears the backend's cumulative count as well.
@@ -164,11 +201,16 @@ pub struct RadioStatus {
 
 impl RadioStatus {
     fn new() -> Self {
+        Self::with_tracker(DropTracker::new())
+    }
+
+    fn with_tracker(drop_tracker: Arc<DropTracker>) -> Self {
         Self {
             center_hz: AtomicU64::new(0),
             sample_rate: AtomicU64::new(0),
             samples: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            drop_tracker,
             overflows: AtomicU32::new(0),
             reset_overruns_pending: AtomicBool::new(false),
             reset_dropped_pending: AtomicBool::new(false),
@@ -277,15 +319,19 @@ pub fn sync_sink_status(status: &RadioStatus, sink: &StreamSink) {
 }
 
 pub fn push_sink(sink: &StreamSink, samples: &[i16]) {
+    let pairs = (samples.len() / 2) as u64;
+    let record_drop = || {
+        sink.dropped.fetch_add(pairs, Ordering::Relaxed);
+        sink.drop_tracker
+            .record(sink.accepted_pairs.load(Ordering::Relaxed), pairs);
+    };
     let Some(producer) = sink.producer.get() else {
-        sink.dropped
-            .fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
+        record_drop();
         return;
     };
     let mut p = producer.lock();
     let Ok(mut chunk) = p.write_chunk_uninit(samples.len()) else {
-        sink.dropped
-            .fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
+        record_drop();
         return;
     };
     let (a, b) = chunk.as_mut_slices();
@@ -296,6 +342,7 @@ pub fn push_sink(sink: &StreamSink, samples: &[i16]) {
         slot.write(value);
     }
     unsafe { chunk.commit_all() };
+    sink.accepted_pairs.fetch_add(pairs, Ordering::Relaxed);
 }
 
 /// A running radio: IQ consumer plus controls for the owning thread.
@@ -403,7 +450,7 @@ pub fn start(descriptor: &DeviceDescriptor, config: &RadioConfig) -> Result<Radi
     let ring = IqRing::for_rate(config.sample_rate);
     let sink = StreamSink::new();
     let _ = sink.producer.set(Mutex::new(ring.producer));
-    let status = Arc::new(RadioStatus::new());
+    let status = Arc::new(RadioStatus::with_tracker(sink.drop_tracker.clone()));
     status
         .center_hz
         .store(config.center_hz.to_bits(), Ordering::Relaxed);
@@ -795,6 +842,47 @@ pub fn check_rate(backend: BackendKind, rate: f64) -> Result<()> {
 }
 
 pub const SAMPLE_RATES_SDRPLAY: &[f64] = sdrplay::SAMPLE_RATES;
+
+#[cfg(test)]
+mod drop_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn ring_overflow_records_gap_after_already_buffered_samples() {
+        let (producer, mut consumer) = rtrb::RingBuffer::<i16>::new(8);
+        let sink = StreamSink::new();
+        sink.producer.set(Mutex::new(producer)).ok();
+        // Fill the 4-pair ring.
+        push_sink(&sink, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(sink.accepted_pairs.load(Ordering::Relaxed), 4);
+        assert!(sink.drop_tracker.peek().is_none());
+
+        // Overflow: the next chunk is dropped at stream position 4.
+        push_sink(&sink, &[9, 10, 11, 12]);
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.drop_tracker.peek(), Some((4, 2)));
+        assert_eq!(sink.accepted_pairs.load(Ordering::Relaxed), 4);
+
+        // Consume the buffered pre-drop samples; the marker stays at the
+        // boundary before the next accepted samples.
+        for expected in 1..=8 {
+            assert_eq!(consumer.pop(), Ok(expected));
+        }
+        assert_eq!(sink.drop_tracker.peek(), Some((4, 2)));
+
+        // Samples accepted after the drop continue from accepted position 4.
+        push_sink(&sink, &[13, 14]);
+        assert_eq!(sink.accepted_pairs.load(Ordering::Relaxed), 5);
+        assert_eq!(consumer.pop(), Ok(13));
+        assert_eq!(consumer.pop(), Ok(14));
+        assert_eq!(sink.drop_tracker.pop(), Some((4, 2)));
+
+        // A later overflow records its own position after the gap.
+        push_sink(&sink, &[15, 16, 17, 18, 19, 20, 21, 22]);
+        push_sink(&sink, &[23, 24, 25, 26]);
+        assert_eq!(sink.drop_tracker.pop(), Some((9, 2)));
+    }
+}
 
 #[cfg(test)]
 mod overload_reset_tests {

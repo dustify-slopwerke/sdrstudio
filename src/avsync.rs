@@ -14,11 +14,21 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 use crate::audio::{AUDIO_RATE, MonitorClock};
+
+/// Process-wide monotonic timeline generation counter.  Recreated timelines
+/// must never reuse a numeric generation of a still-queued frame from a
+/// previous timeline instance.
+static NEXT_TIMELINE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_timeline_generation() -> u64 {
+    NEXT_TIMELINE_GENERATION.fetch_add(1, Ordering::Relaxed).max(1)
+}
 
 /// Playout buffer lead for audio placed on the monitor ring (0.5 s at 48 kHz).
 /// Large enough to absorb decoder/FEC stalls and DSP batching jitter.
@@ -119,7 +129,7 @@ impl ProgramTimeline {
             program,
             clock,
             state: Mutex::new(TimelineState {
-                generation: 1,
+                generation: next_timeline_generation(),
                 segments: VecDeque::new(),
                 pts_ref: None,
                 pending_anchor: None,
@@ -147,7 +157,7 @@ impl ProgramTimeline {
     /// `audio_expected` marks the programme the user selected for audio.
     pub fn reset(&self, audio_expected: bool) {
         let mut st = self.state.lock();
-        st.generation = st.generation.wrapping_add(1).max(1);
+        st.generation = next_timeline_generation();
         st.segments.clear();
         st.pts_ref = None;
         st.pending_anchor = None;
@@ -255,6 +265,14 @@ impl ProgramTimeline {
             st.map_base = None;
             st.free_anchor = None;
             st.video_wait_since = None;
+            // A discontinuity (dropped samples, decode stall, stream reset)
+            // invalidates the drift estimate: without clearing it a transient
+            // lead error pins rate_scale at its slew bound and takes minutes
+            // of deadband crossing to unwind, producing repeated reanchors.
+            st.rate_scale = 1.0;
+            st.last_scale_update = None;
+            st.lead_avg_frames = 0.0;
+            st.stats.rate_ppm = 0;
             st.stats.audio_reanchors += 1;
             target = written_i + AUDIO_LEAD_FRAMES as i64;
             st.pending_anchor = Some((pts, target));
@@ -506,6 +524,31 @@ mod tests {
     }
 
     #[test]
+    fn reanchor_resets_drift_pll_state() {
+        let tl = ProgramTimeline::new(1, None);
+        let t0 = Instant::now();
+        tl.audio_target_frame(90_000, 10_000, t0);
+        {
+            let mut st = tl.state.lock();
+            st.rate_scale = 0.9985;
+            st.lead_avg_frames = 25_000.0;
+            st.stats.rate_ppm = -1_500;
+            st.last_scale_update = Some(t0);
+        }
+        // A >5 s forward PTS jump reanchors at the live edge.
+        let before = tl.stats().audio_reanchors;
+        let target = tl.audio_target_frame(90_000 + 90_000 * 10, 30_000, t0);
+        assert_eq!(target, 30_000 + AUDIO_LEAD_FRAMES as i64);
+        let stats = tl.stats();
+        assert_eq!(stats.audio_reanchors, before + 1);
+        assert_eq!(stats.rate_ppm, 0, "drift trim reset on reanchor");
+        let st = tl.state.lock();
+        assert_eq!(st.rate_scale, 1.0);
+        assert_eq!(st.lead_avg_frames, 0.0);
+        assert!(st.last_scale_update.is_none());
+    }
+
+    #[test]
     fn discontinuity_reanchors_at_live_edge() {
         let tl = ProgramTimeline::new(1, None);
         let start = tl.audio_target_frame(90_000, 10_000, Instant::now());
@@ -560,7 +603,8 @@ mod tests {
         let t0 = Instant::now();
         tl.set_audio_expected(true);
         let (generation, pts) = tl.video_pts(90_000, t0);
-        assert_eq!(generation, 1);
+        assert_eq!(generation, tl.generation());
+        assert!(generation >= 1);
         assert_eq!(pts, 90_000);
         // Before the audio wait timeout there is no clock yet.
         assert!(tl.now_pts(t0 + Duration::from_millis(100), false).is_none());
