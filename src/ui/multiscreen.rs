@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Ui, pos2, vec2,
+    TextureOptions, Ui, ViewportCommand, pos2, vec2,
 };
 use parking_lot::Mutex;
 
@@ -39,6 +39,8 @@ pub struct MultiScreenUi {
     pub open: bool,
     pub hub: Option<Arc<DvbTHub>>,
     pub maximized_program: Option<u16>,
+    /// Native fullscreen on the monitor the DVB window is currently on.
+    pub fullscreen: bool,
     pub show_radio: bool,
     pub geometry: MultiGeometry,
     textures: HashMap<u16, CachedFrame>,
@@ -50,6 +52,7 @@ impl Default for MultiScreenUi {
             open: false,
             hub: None,
             maximized_program: None,
+            fullscreen: false,
             show_radio: true,
             geometry: MultiGeometry::default(),
             textures: HashMap::new(),
@@ -190,6 +193,7 @@ fn update_geometry(ui: &Ui, state: &Arc<Mutex<MultiScreenUi>>) -> bool {
     if vp.close_requested() {
         let mut s = state.lock();
         s.open = false;
+        s.fullscreen = false;
         s.textures.clear();
         if let Some(hub) = &s.hub {
             hub.set_video_active(false);
@@ -199,7 +203,10 @@ fn update_geometry(ui: &Ui, state: &Arc<Mutex<MultiScreenUi>>) -> bool {
     let mut s = state.lock();
     let maximized = vp.maximized.unwrap_or(false);
     s.geometry.maximized = maximized;
-    if !maximized {
+    // Do not persist monitor-sized geometry while fullscreen; leaving
+    // fullscreen restores winit's windowed size and stale values would make
+    // the next launch open oversized.
+    if !maximized && !s.fullscreen {
         if let Some(outer) = vp.outer_rect {
             s.geometry.x = Some(outer.min.x);
             s.geometry.y = Some(outer.min.y);
@@ -348,6 +355,7 @@ fn draw(ui: &mut Ui, state: &Arc<Mutex<MultiScreenUi>>) {
     };
     let max_prog = state.lock().maximized_program;
     let show_radio = state.lock().show_radio;
+    let fullscreen = state.lock().fullscreen;
     let all_programs = hub.programs();
     let programs: Vec<DvbTProgram> = all_programs
         .iter()
@@ -360,7 +368,39 @@ fn draw(ui: &mut Ui, state: &Arc<Mutex<MultiScreenUi>>) {
             state.lock().maximized_program = None;
         }
     }
-    let maximized = state.lock().maximized_program;
+    let mut maximized = state.lock().maximized_program;
+    // Fullscreen hotkey: F toggles native fullscreen for the current DVB
+    // stream; from the grid it first maximises the selected (or first video)
+    // programme so the whole monitor shows that stream.
+    let key_f = ui.input(|i| i.key_pressed(Key::F) && !i.modifiers.any());
+    if key_f {
+        let mut s = state.lock();
+        if s.fullscreen {
+            s.fullscreen = false;
+            drop(s);
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        } else {
+            if s.maximized_program.is_none() {
+                let selected = hub.selected_program();
+                let pick = programs
+                    .iter()
+                    .find(|p| p.program_number == selected && p.is_video())
+                    .or_else(|| programs.iter().find(|p| p.is_video()))
+                    .map(|p| p.program_number);
+                if let Some(p) = pick {
+                    s.maximized_program = Some(p);
+                    hub.select_program(p);
+                }
+            }
+            if s.maximized_program.is_some() {
+                s.fullscreen = true;
+                drop(s);
+                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            }
+        }
+    }
+    maximized = state.lock().maximized_program;
     // Only feed the visible programme's video decoder when one tile is
     // maximised; hidden programmes stay idle instead of competing with the
     // live DVB decoder/DSP on every core.
@@ -582,11 +622,14 @@ fn draw_tile(
     };
     painter.rect_stroke(rect, CornerRadius::same(6), border, StrokeKind::Inside);
 
-    // Hover expand button (top-right).
+    // Hover expand button (top-right) and fullscreen button beside it.
     let expand_rect =
         Rect::from_min_size(pos2(rect.max.x - 30.0, rect.min.y + 6.0), vec2(24.0, 24.0));
     let expand_resp = ui.interact(expand_rect, id.with("expand"), Sense::click());
-    if resp.hovered() || expand_resp.hovered() {
+    let fs_rect =
+        Rect::from_min_size(pos2(rect.max.x - 58.0, rect.min.y + 6.0), vec2(24.0, 24.0));
+    let fs_resp = ui.interact(fs_rect, id.with("fullscreen"), Sense::click());
+    if resp.hovered() || expand_resp.hovered() || fs_resp.hovered() {
         painter.rect_filled(
             expand_rect,
             CornerRadius::same(5),
@@ -622,7 +665,41 @@ fn draw_tile(
             Stroke::new(1.5, TEXT),
         );
     }
-    if expand_resp.clicked() || resp.double_clicked() {
+    if fs_resp.hovered() {
+        painter.rect_filled(
+            fs_rect,
+            CornerRadius::same(5),
+            Color32::from_rgba_unmultiplied(8, 12, 16, 200),
+        );
+        painter.rect_stroke(
+            fs_rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, BORDER),
+            StrokeKind::Inside,
+        );
+        let r = fs_rect.shrink(6.0);
+        for (a, b) in [
+            (r.left_top(), r.left_bottom()),
+            (r.left_top(), r.right_top()),
+            (r.right_top(), r.right_bottom()),
+            (r.right_top(), r.left_top()),
+            (r.left_bottom(), r.right_bottom()),
+            (r.left_bottom(), r.left_top()),
+            (r.right_bottom(), r.right_top()),
+            (r.right_bottom(), r.left_bottom()),
+        ] {
+            painter.line_segment([a, b], Stroke::new(1.3, TEXT));
+        }
+    }
+    if fs_resp.clicked() {
+        hub.select_program(prog.program_number);
+        let mut s = state.lock();
+        s.maximized_program = Some(prog.program_number);
+        s.fullscreen = true;
+        drop(s);
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Fullscreen(true));
+    } else if expand_resp.clicked() || resp.double_clicked() {
         hub.select_program(prog.program_number);
         state.lock().maximized_program = Some(prog.program_number);
     } else if resp.clicked() {
@@ -639,6 +716,50 @@ fn maximized_title(prog: &DvbTProgram) -> String {
         label.push_str(program);
     }
     label
+}
+
+fn draw_overlay_button(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    id: egui::Id,
+    label: &str,
+) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(5),
+        if resp.hovered() {
+            Color32::from_rgb(0x1D, 0x29, 0x36)
+        } else {
+            PANEL
+        },
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, if resp.hovered() { ACCENT } else { BORDER }),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.5),
+        TEXT,
+    );
+    resp
+}
+
+fn set_dvb_fullscreen(ui: &Ui, state: &Arc<Mutex<MultiScreenUi>>, fullscreen: bool) {
+    let mut s = state.lock();
+    if s.fullscreen == fullscreen {
+        return;
+    }
+    s.fullscreen = fullscreen;
+    drop(s);
+    ui.ctx()
+        .send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
 }
 
 fn draw_maximized(
@@ -672,80 +793,110 @@ fn draw_maximized(
     } else {
         draw_placeholder(&painter, rect, prog);
     }
-    // Top overlay bar.
-    let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 38.0));
-    painter.rect_filled(bar, 0.0, Color32::from_rgba_unmultiplied(5, 8, 12, 185));
-    let grid_btn = Rect::from_min_size(pos2(rect.min.x + 8.0, rect.min.y + 7.0), vec2(58.0, 24.0));
-    let grid_resp = ui.interact(
-        grid_btn,
-        ui.make_persistent_id("dvbt-grid-btn"),
-        Sense::click(),
-    );
-    painter.rect_filled(
-        grid_btn,
-        CornerRadius::same(5),
-        if grid_resp.hovered() {
-            Color32::from_rgb(0x1D, 0x29, 0x36)
-        } else {
-            PANEL
-        },
-    );
-    painter.rect_stroke(
-        grid_btn,
-        CornerRadius::same(5),
-        Stroke::new(1.0, if grid_resp.hovered() { ACCENT } else { BORDER }),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        grid_btn.center(),
-        Align2::CENTER_CENTER,
-        "Grid",
-        FontId::proportional(11.5),
-        TEXT,
-    );
-    let left = maximized_title(prog);
-    let right = match (&prog.video, &prog.audio) {
-        (Some(v), Some(a)) => format!(
-            "{} · {}{}",
-            v.codec_label(),
-            a.codec_label(),
-            a.language
-                .as_deref()
-                .map(|l| format!(" ({l})"))
-                .unwrap_or_default()
-        ),
-        (Some(v), None) => v.codec_label().to_owned(),
-        (None, Some(a)) => format!("radio · {}", a.codec_label()),
-        _ => String::new(),
-    };
-    let right_font = FontId::proportional(10.5);
-    let right_width = painter
-        .layout_no_wrap(right.clone(), right_font.clone(), MUTED)
-        .size()
-        .x;
-    let max_left_width = (rect.width() - 76.0 - 10.0 - right_width - 12.0).max(0.0);
-    let left = fit_text(&painter, &left, FontId::proportional(13.0), max_left_width);
-    painter.text(
-        pos2(rect.min.x + 76.0, bar.center().y),
-        Align2::LEFT_CENTER,
-        left,
-        FontId::proportional(13.0),
-        TEXT,
-    );
-    painter.text(
-        pos2(rect.max.x - 10.0, bar.center().y),
-        Align2::RIGHT_CENTER,
-        right,
-        right_font,
-        MUTED,
-    );
+    let fullscreen = state.lock().fullscreen;
+    // In fullscreen the video fills the whole monitor; the overlay bar only
+    // reappears when the pointer approaches the top edge (mouse control).
+    let pointer_near_top = ui.input(|i| {
+        i.pointer
+            .hover_pos()
+            .is_some_and(|p| p.y <= rect.min.y + 70.0)
+    });
+    let show_bar = !fullscreen || pointer_near_top;
+    let mut exit_maximized = false;
+    let mut toggle_fullscreen = false;
+    if show_bar {
+        let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 38.0));
+        painter.rect_filled(bar, 0.0, Color32::from_rgba_unmultiplied(5, 8, 12, 185));
+        let grid_btn =
+            Rect::from_min_size(pos2(rect.min.x + 8.0, rect.min.y + 7.0), vec2(58.0, 24.0));
+        let grid_resp = draw_overlay_button(
+            ui,
+            &painter,
+            grid_btn,
+            ui.make_persistent_id("dvbt-grid-btn"),
+            "Grid",
+        );
+        let fs_btn = Rect::from_min_size(
+            pos2(rect.min.x + 8.0 + 58.0 + 6.0, rect.min.y + 7.0),
+            vec2(84.0, 24.0),
+        );
+        let fs_label = if fullscreen { "Window" } else { "Fullscreen" };
+        let fs_resp = draw_overlay_button(
+            ui,
+            &painter,
+            fs_btn,
+            ui.make_persistent_id("dvbt-fullscreen-btn"),
+            fs_label,
+        );
+        let left = maximized_title(prog);
+        let right = match (&prog.video, &prog.audio) {
+            (Some(v), Some(a)) => format!(
+                "{} · {}{}",
+                v.codec_label(),
+                a.codec_label(),
+                a.language
+                    .as_deref()
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default()
+            ),
+            (Some(v), None) => v.codec_label().to_owned(),
+            (None, Some(a)) => format!("radio · {}", a.codec_label()),
+            _ => String::new(),
+        };
+        let right_font = FontId::proportional(10.5);
+        let right_width = painter
+            .layout_no_wrap(right.clone(), right_font.clone(), MUTED)
+            .size()
+            .x;
+        let left_x = fs_btn.max.x + 10.0;
+        let max_left_width = (rect.width() - (left_x - rect.min.x) - 10.0 - right_width - 12.0)
+            .max(0.0);
+        let left = fit_text(&painter, &left, FontId::proportional(13.0), max_left_width);
+        painter.text(
+            pos2(left_x, bar.center().y),
+            Align2::LEFT_CENTER,
+            left,
+            FontId::proportional(13.0),
+            TEXT,
+        );
+        painter.text(
+            pos2(rect.max.x - 10.0, bar.center().y),
+            Align2::RIGHT_CENTER,
+            right,
+            right_font,
+            MUTED,
+        );
+        if grid_resp.clicked() {
+            exit_maximized = true;
+        }
+        if fs_resp.clicked() {
+            toggle_fullscreen = true;
+        }
+    }
     let exit = ui.input(|i| i.key_pressed(Key::Escape));
-    if grid_resp.clicked() || resp.double_clicked() || exit {
+    if resp.double_clicked() {
+        // Mouse: double-click the full-window stream to toggle fullscreen.
+        toggle_fullscreen = true;
+    }
+    if exit {
+        if fullscreen {
+            toggle_fullscreen = true;
+        } else {
+            exit_maximized = true;
+        }
+    }
+    if exit_maximized {
         state.lock().maximized_program = None;
+        if fullscreen {
+            set_dvb_fullscreen(ui, state, false);
+        }
         return;
     }
-    // Escape/click outside logic done; audio selection is already this
-    // programme when it was maximised, but ensure clicking also selects.
+    if toggle_fullscreen {
+        set_dvb_fullscreen(ui, state, !fullscreen);
+    }
+    // Audio selection is already this programme when it was maximised, but
+    // ensure clicking also selects.
     if resp.clicked() {
         hub.select_program(prog.program_number);
     }
