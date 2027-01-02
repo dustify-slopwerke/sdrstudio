@@ -12,8 +12,8 @@ pub mod ring;
 pub mod rtlsdr;
 pub mod sdrplay;
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
@@ -26,7 +26,7 @@ pub use recorder::RecorderControl;
 pub use ring::IqRing;
 pub use sdrplay::{Bandwidth, SdrplayConfig, SdrplayReceiver, StreamSink};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BackendKind {
     Sdrplay,
     RtlSdr,
@@ -52,8 +52,44 @@ pub struct DeviceDescriptor {
     pub index: usize,
     pub name: String,
     pub serial: String,
+    /// SDRplay tuner selection (RSPduo exposes two tuners under one serial).
+    pub tuner: u8,
     /// Highest valid SDRplay LNA state (0 for other backends).
     pub max_lna_state: u8,
+}
+
+impl DeviceDescriptor {
+    /// Stable identity key used to prevent two radios opening the same
+    /// hardware.  File playback sessions are exempt (repeated files allowed).
+    /// Prefers serial (+ tuner), falling back to model/index only when the
+    /// backend reports no serial.
+    pub fn hardware_key(&self) -> Option<DeviceKey> {
+        if self.backend == BackendKind::File {
+            return None;
+        }
+        let serial = self.serial.trim();
+        let id = if !serial.is_empty() {
+            if self.backend == BackendKind::Sdrplay {
+                format!("{serial}:tuner{}", self.tuner)
+            } else {
+                serial.to_owned()
+            }
+        } else if self.backend == BackendKind::Sdrplay {
+            format!("{}:tuner{}", self.name, self.tuner)
+        } else {
+            format!("{}#{}", self.name, self.index)
+        };
+        Some(DeviceKey {
+            backend: self.backend,
+            id,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceKey {
+    pub backend: BackendKind,
+    pub id: String,
 }
 
 /// Gain and hardware options for every backend.
@@ -353,6 +389,7 @@ pub struct RadioSession {
     pub commands: Sender<RadioCommand>,
     pub sample_rate: f64,
     join: Option<JoinHandle<()>>,
+    _lease: DeviceLease,
 }
 
 impl RadioSession {
@@ -400,6 +437,7 @@ pub fn enumerate_devices() -> (Vec<DeviceDescriptor>, Vec<String>) {
                     index: info.index,
                     name: format!("{} ({})", info.model, info.serial),
                     serial: info.serial,
+                    tuner: info.tuner.max(0) as u8,
                     max_lna_state: sdrplay::max_lna_state_for_hw(info.hw_ver),
                 });
             }
@@ -417,6 +455,7 @@ pub fn enumerate_devices() -> (Vec<DeviceDescriptor>, Vec<String>) {
                         index,
                         name,
                         serial,
+                        tuner: 0,
                         max_lna_state: 0,
                     }),
             )
@@ -434,6 +473,7 @@ pub fn enumerate_devices() -> (Vec<DeviceDescriptor>, Vec<String>) {
                         index,
                         name,
                         serial,
+                        tuner: 0,
                         max_lna_state: 0,
                     }),
             )
@@ -444,9 +484,101 @@ pub fn enumerate_devices() -> (Vec<DeviceDescriptor>, Vec<String>) {
     (devices, notes)
 }
 
+static DEVICE_LEASES: OnceLock<Mutex<HashSet<DeviceKey>>> = OnceLock::new();
+
+fn device_leases() -> &'static Mutex<HashSet<DeviceKey>> {
+    DEVICE_LEASES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Exclusive ownership of a hardware device while a radio session is alive.
+/// Dropping the lease (session stop/drop) releases the device.
+pub struct DeviceLease {
+    key: Option<DeviceKey>,
+}
+
+impl DeviceLease {
+    fn none() -> Self {
+        Self { key: None }
+    }
+}
+
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            device_leases().lock().remove(&key);
+        }
+    }
+}
+
+/// Acquire exclusive use of a hardware device, or fail if another radio
+/// already holds it.
+pub fn acquire_device(descriptor: &DeviceDescriptor) -> Result<DeviceLease> {
+    let Some(key) = descriptor.hardware_key() else {
+        return Ok(DeviceLease::none());
+    };
+    let mut leases = device_leases().lock();
+    if !leases.insert(key.clone()) {
+        bail!(
+            "{} is already in use by another radio",
+            descriptor.name
+        );
+    }
+    Ok(DeviceLease { key: Some(key) })
+}
+
+/// Whether a hardware device is currently leased by a running radio.
+pub fn device_in_use(descriptor: &DeviceDescriptor) -> bool {
+    descriptor
+        .hardware_key()
+        .is_some_and(|key| device_leases().lock().contains(&key))
+}
+
+/// Resolve a device to its current backend index by stable identity (serial),
+/// falling back to the stored index when the device reports no serial or is
+/// no longer found.
+fn resolve_device_index(descriptor: &DeviceDescriptor) -> usize {
+    let serial = descriptor.serial.trim();
+    if serial.is_empty() {
+        return descriptor.index;
+    }
+    match descriptor.backend {
+        BackendKind::RtlSdr => {
+            if let Ok(found) = rtlsdr::enumerate()
+                && let Some((index, _, _)) = found
+                    .into_iter()
+                    .find(|(_, _, dev_serial)| dev_serial.trim() == serial)
+            {
+                return index;
+            }
+        }
+        BackendKind::HackRf => {
+            if let Ok(found) = hackrf::enumerate()
+                && let Some((index, _, _)) = found
+                    .into_iter()
+                    .find(|(_, _, dev_serial)| dev_serial.trim() == serial)
+            {
+                return index;
+            }
+        }
+        BackendKind::Sdrplay => {
+            if let Ok(api) = sdrplay::SdrplayApi::open()
+                && let Some(info) = api
+                    .devices()
+                    .into_iter()
+                    .find(|info| info.serial == serial && info.tuner.max(0) as u8 == descriptor.tuner)
+            {
+                return info.index;
+            }
+        }
+        BackendKind::File => {}
+    }
+    descriptor.index
+}
+
 /// Start streaming from a device.  The returned ring consumer belongs to the
 /// DSP thread and the command sender to the UI.
 pub fn start(descriptor: &DeviceDescriptor, config: &RadioConfig) -> Result<RadioSession> {
+    let lease = acquire_device(descriptor)?;
     let ring = IqRing::for_rate(config.sample_rate);
     let sink = StreamSink::new();
     let _ = sink.producer.set(Mutex::new(ring.producer));
@@ -462,7 +594,8 @@ pub fn start(descriptor: &DeviceDescriptor, config: &RadioConfig) -> Result<Radi
     let (cmd_tx, cmd_rx) = channel();
     let worker_status = status.clone();
     let sink_for_thread = sink.clone();
-    let descriptor_owned = descriptor.clone();
+    let mut descriptor_owned = descriptor.clone();
+    descriptor_owned.index = resolve_device_index(descriptor);
     let config_owned = config.clone();
 
     let join = std::thread::Builder::new()
@@ -508,6 +641,7 @@ pub fn start(descriptor: &DeviceDescriptor, config: &RadioConfig) -> Result<Radi
         commands: cmd_tx,
         sample_rate: config.sample_rate,
         join: Some(join),
+        _lease: lease,
     })
 }
 
@@ -842,6 +976,64 @@ pub fn check_rate(backend: BackendKind, rate: f64) -> Result<()> {
 }
 
 pub const SAMPLE_RATES_SDRPLAY: &[f64] = sdrplay::SAMPLE_RATES;
+
+#[cfg(test)]
+mod device_lease_tests {
+    use super::*;
+
+    fn hw(backend: BackendKind, serial: &str, tuner: u8, index: usize) -> DeviceDescriptor {
+        DeviceDescriptor {
+            backend,
+            index,
+            name: format!("Test device {serial}"),
+            serial: serial.to_owned(),
+            tuner,
+            max_lna_state: 0,
+        }
+    }
+
+    #[test]
+    fn lease_rejects_duplicate_hardware_and_releases_on_drop() {
+        let first = hw(BackendKind::RtlSdr, "LEASE-A-1", 0, 0);
+        let same_later = hw(BackendKind::RtlSdr, "LEASE-A-1", 0, 3);
+        let other = hw(BackendKind::RtlSdr, "LEASE-A-2", 0, 1);
+        let lease = acquire_device(&first).expect("first lease");
+        assert!(device_in_use(&first));
+        assert!(device_in_use(&same_later));
+        assert!(acquire_device(&same_later).is_err());
+        let lease2 = acquire_device(&other).expect("distinct device allowed");
+        assert!(device_in_use(&other));
+        drop(lease);
+        assert!(!device_in_use(&first));
+        let lease3 = acquire_device(&same_later).expect("released device re-acquirable");
+        drop(lease2);
+        drop(lease3);
+    }
+
+    #[test]
+    fn sdrplay_tuners_are_distinct_but_same_serial_blocks() {
+        let tuner_a = hw(BackendKind::Sdrplay, "RSPDUO-1", 0, 0);
+        let tuner_b = hw(BackendKind::Sdrplay, "RSPDUO-1", 1, 1);
+        let other_copy = hw(BackendKind::Sdrplay, "RSPDUO-1", 0, 5);
+        let a = acquire_device(&tuner_a).expect("tuner A");
+        let b = acquire_device(&tuner_b).expect("tuner B distinct");
+        assert!(acquire_device(&other_copy).is_err());
+        drop(a);
+        drop(b);
+    }
+
+    #[test]
+    fn file_playback_is_exempt_from_leases() {
+        let file_a = hw(BackendKind::File, "/tmp/rec.iq", 0, 0);
+        let file_b = hw(BackendKind::File, "/tmp/rec.iq", 0, 0);
+        assert!(file_a.hardware_key().is_none());
+        let a = acquire_device(&file_a).expect("file lease");
+        let b = acquire_device(&file_b).expect("same file allowed twice");
+        assert!(!device_in_use(&file_a));
+        drop(a);
+        drop(b);
+    }
+}
 
 #[cfg(test)]
 mod drop_tracker_tests {

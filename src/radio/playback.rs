@@ -171,8 +171,10 @@ pub fn start(path: &Path, config: &RadioConfig, options: PlaybackOptions) -> Res
         index: 0,
         name,
         serial: info.path.display().to_string(),
+        tuner: 0,
         max_lna_state: 0,
     };
+    let lease = super::acquire_device(&descriptor)?;
 
     let (cmd_tx, cmd_rx) = channel();
     let worker_status = status.clone();
@@ -207,6 +209,7 @@ pub fn start(path: &Path, config: &RadioConfig, options: PlaybackOptions) -> Res
         commands: cmd_tx,
         sample_rate: info.sample_rate_hz,
         join: Some(join),
+        _lease: lease,
     })
 }
 

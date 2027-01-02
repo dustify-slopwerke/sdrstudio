@@ -396,6 +396,50 @@ pub struct DeviceInfo {
     pub available: bool,
 }
 
+/// Serialises vendor API calls across concurrently running SDRplay radios.
+/// Callbacks only touch atomics/queues and never take this lock, so it is
+/// safe to hold across `Init`/`Update`/`Uninit`.
+static API_CALL_LOCK: Mutex<()> = Mutex::new(());
+
+struct SharedApi {
+    fns: Arc<ApiFns>,
+    devices: Vec<DeviceT>,
+    leases: usize,
+}
+
+// SAFETY: access to the raw device descriptors is serialised by shared_api()
+// and vendor calls by API_CALL_LOCK; selected device handles stay with their
+// owning radio thread.
+unsafe impl Send for SharedApi {}
+
+static SHARED_API: OnceLock<Mutex<Option<SharedApi>>> = OnceLock::new();
+
+fn shared_api() -> &'static Mutex<Option<SharedApi>> {
+    SHARED_API.get_or_init(|| Mutex::new(None))
+}
+
+/// Keeps the process-wide SDRplay API open while any handle or receiver is
+/// alive; the API is closed when the last lease drops.
+struct ApiLease {
+    fns: Arc<ApiFns>,
+}
+
+impl Drop for ApiLease {
+    fn drop(&mut self) {
+        let mut guard = shared_api().lock();
+        if let Some(shared) = guard.as_mut() {
+            shared.leases = shared.leases.saturating_sub(1);
+            if shared.leases == 0 {
+                let _call = API_CALL_LOCK.lock();
+                unsafe {
+                    let _ = (self.fns.close)();
+                }
+                *guard = None;
+            }
+        }
+    }
+}
+
 fn model_name(hw_ver: u8) -> &'static str {
     match hw_ver {
         SDRPLAY_RSP1_ID => "RSP1",
@@ -412,51 +456,71 @@ fn model_name(hw_ver: u8) -> &'static str {
 pub struct SdrplayApi {
     fns: Arc<ApiFns>,
     devices: Vec<DeviceT>,
-    opened: bool,
+    lease: Arc<ApiLease>,
 }
 
 impl SdrplayApi {
-    /// Load the API and enumerate attached devices.
+    /// Load the API once per process and enumerate attached devices.  Each
+    /// caller holds a reference-counted lease; the API stays open while any
+    /// radio is running.
     pub fn open() -> Result<Self> {
-        let fns = Arc::new(ApiFns::load()?);
-        unsafe {
-            let rc = (fns.open)();
-            if rc != 0 {
-                bail!(
-                    "{}",
-                    sdrplay_error_message("sdrplay_api_Open", &fns.error(rc), rc)
-                );
-            }
-            let mut version = 0.0f32;
-            let _ = (fns.api_version)(&mut version);
-            let mut devices = vec![
-                DeviceT {
-                    ser_no: [0; 64],
-                    hw_ver: 0,
-                    tuner: 0,
-                    rsp_duo_mode: 0,
-                    valid: 0,
-                    rsp_duo_sample_freq: 0.0,
-                    dev: std::ptr::null_mut(),
-                };
-                MAX_DEVICES
-            ];
-            let mut count = 0u32;
-            let rc = (fns.get_devices)(devices.as_mut_ptr(), &mut count, MAX_DEVICES as u32);
-            if rc != 0 {
-                let _ = (fns.close)();
-                bail!(
-                    "{}",
-                    sdrplay_error_message("sdrplay_api_GetDevices", &fns.error(rc), rc)
-                );
-            }
-            devices.truncate((count as usize).min(MAX_DEVICES));
-            Ok(Self {
+        let mut guard = shared_api().lock();
+        if guard.is_none() {
+            let fns = Arc::new(ApiFns::load()?);
+            let devices = {
+                let _call = API_CALL_LOCK.lock();
+                unsafe {
+                    let rc = (fns.open)();
+                    if rc != 0 {
+                        bail!(
+                            "{}",
+                            sdrplay_error_message("sdrplay_api_Open", &fns.error(rc), rc)
+                        );
+                    }
+                    let mut version = 0.0f32;
+                    let _ = (fns.api_version)(&mut version);
+                    let mut devices = vec![
+                        DeviceT {
+                            ser_no: [0; 64],
+                            hw_ver: 0,
+                            tuner: 0,
+                            rsp_duo_mode: 0,
+                            valid: 0,
+                            rsp_duo_sample_freq: 0.0,
+                            dev: std::ptr::null_mut(),
+                        };
+                        MAX_DEVICES
+                    ];
+                    let mut count = 0u32;
+                    let rc =
+                        (fns.get_devices)(devices.as_mut_ptr(), &mut count, MAX_DEVICES as u32);
+                    if rc != 0 {
+                        let _ = (fns.close)();
+                        bail!(
+                            "{}",
+                            sdrplay_error_message("sdrplay_api_GetDevices", &fns.error(rc), rc)
+                        );
+                    }
+                    devices.truncate((count as usize).min(MAX_DEVICES));
+                    devices
+                }
+            };
+            *guard = Some(SharedApi {
                 fns,
                 devices,
-                opened: true,
-            })
+                leases: 0,
+            });
         }
+        let shared = guard.as_mut().expect("shared SDRplay API");
+        shared.leases += 1;
+        let fns = shared.fns.clone();
+        let devices = shared.devices.clone();
+        let lease = Arc::new(ApiLease { fns: fns.clone() });
+        Ok(Self {
+            fns,
+            devices,
+            lease,
+        })
     }
 
     pub fn devices(&self) -> Vec<DeviceInfo> {
@@ -478,42 +542,36 @@ impl SdrplayApi {
     }
 
     /// Select one device and take ownership of it.  Dropping the returned
-    /// receiver releases the device and closes the API.
+    /// receiver releases the device; the shared API closes after the last
+    /// handle/receiver drops.
     pub fn select(&mut self, index: usize) -> Result<SdrplayReceiver> {
         let dev = self
             .devices
             .get_mut(index)
             .ok_or_else(|| anyhow!("device index {index} out of range"))?;
-        unsafe {
-            if let Some(f) = self.fns.disable_heartbeat {
-                // Must be called before SelectDevice; useful under debuggers.
-                let _ = f();
-            }
-            let rc = (self.fns.select_device)(dev);
-            if rc != 0 {
-                bail!(
-                    "{}",
-                    sdrplay_error_message("sdrplay_api_SelectDevice", &self.fns.error(rc), rc)
-                );
+        {
+            let _call = API_CALL_LOCK.lock();
+            unsafe {
+                if let Some(f) = self.fns.disable_heartbeat {
+                    // Must be called before SelectDevice; useful under debuggers.
+                    let _ = f();
+                }
+                let rc = (self.fns.select_device)(dev);
+                if rc != 0 {
+                    bail!(
+                        "{}",
+                        sdrplay_error_message("sdrplay_api_SelectDevice", &self.fns.error(rc), rc)
+                    );
+                }
             }
         }
-        self.opened = false;
         Ok(SdrplayReceiver {
             fns: self.fns.clone(),
+            lease: self.lease.clone(),
             device: *dev,
             streaming: false,
             ctx_addr: None,
         })
-    }
-}
-
-impl Drop for SdrplayApi {
-    fn drop(&mut self) {
-        if self.opened {
-            unsafe {
-                let _ = (self.fns.close)();
-            }
-        }
     }
 }
 
@@ -736,6 +794,7 @@ unsafe extern "C" fn event_callback(
 
 pub struct SdrplayReceiver {
     fns: Arc<ApiFns>,
+    lease: Arc<ApiLease>,
     device: DeviceT,
     streaming: bool,
     /// Raw `Arc<StreamSink>` handed to the callback context.
@@ -779,6 +838,7 @@ impl SdrplayReceiver {
         if self.streaming {
             bail!("receiver already streaming");
         }
+        let _call = API_CALL_LOCK.lock();
         unsafe {
             let mut params: *mut DeviceParamsT = std::ptr::null_mut();
             let rc = (self.fns.get_device_params)(self.device.dev, &mut params);
@@ -995,6 +1055,7 @@ impl SdrplayReceiver {
         &mut self,
         f: impl FnOnce(&mut DevParamsT, &mut RxChannelParamsT),
     ) -> Result<()> {
+        let _call = API_CALL_LOCK.lock();
         unsafe {
             let mut params: *mut DeviceParamsT = std::ptr::null_mut();
             let rc = (self.fns.get_device_params)(self.device.dev, &mut params);
@@ -1020,7 +1081,10 @@ impl SdrplayReceiver {
         const RETRY_DELAYS_MS: [u64; 3] = [50, 100, 200];
         let mut attempt = 0;
         loop {
-            let rc = unsafe { (self.fns.update)(self.device.dev, tuner, reason, reason_ext1) };
+            let rc = {
+                let _call = API_CALL_LOCK.lock();
+                unsafe { (self.fns.update)(self.device.dev, tuner, reason, reason_ext1) }
+            };
             if rc == 0 {
                 return Ok(());
             }
@@ -1048,8 +1112,11 @@ impl SdrplayReceiver {
                         .store(false, Ordering::Release);
                 }
             }
-            unsafe {
-                let _ = (self.fns.uninit)(self.device.dev);
+            {
+                let _call = API_CALL_LOCK.lock();
+                unsafe {
+                    let _ = (self.fns.uninit)(self.device.dev);
+                }
             }
             self.streaming = false;
             if let Some(addr) = self.ctx_addr.take() {
@@ -1065,10 +1132,15 @@ impl SdrplayReceiver {
 impl Drop for SdrplayReceiver {
     fn drop(&mut self) {
         self.stop();
-        unsafe {
-            let _ = (self.fns.release_device)(&mut self.device);
-            let _ = (self.fns.close)();
+        {
+            let _call = API_CALL_LOCK.lock();
+            unsafe {
+                let _ = (self.fns.release_device)(&mut self.device);
+            }
         }
+        // The lease field drops after this body, closing the shared API if
+        // this was its last user.
+        let _ = &self.lease;
     }
 }
 
