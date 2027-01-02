@@ -5632,6 +5632,88 @@ impl DecodeEngine {
     }
 }
 
+/// One contiguous span of demodulated audio captured at a fixed tuning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TuningSegment {
+    start_sample: u64,
+    center_hz: f64,
+    offset_hz: f64,
+}
+
+/// Tuning history along a channel's audio-sample timeline.
+///
+/// Slot and window decoders buffer audio for seconds or minutes before a
+/// result is emitted (for example an FT8 slot decoded at the end of its 15 s
+/// period).  If the receiver is retuned meanwhile, the block that happens to
+/// trigger decoding carries the new tuning, not the one the signal was heard
+/// on.  Recording tuning changes against the sample timeline lets each packet
+/// be labelled with the frequency its audio was actually received on.
+#[derive(Default)]
+struct TuningHistory {
+    segments: std::collections::VecDeque<TuningSegment>,
+}
+
+impl TuningHistory {
+    const MAX_SEGMENTS: usize = 4096;
+    const MAX_RETENTION_SAMPLES: u64 = 2 * 60 * 60 * AUDIO_RATE as u64;
+
+    fn observe(&mut self, block: &AudioBlock) {
+        let start = block.start_sample;
+        // A fresh channel sink restarts the audio timeline from zero.
+        if self
+            .segments
+            .back()
+            .is_some_and(|last| start < last.start_sample)
+        {
+            self.segments.clear();
+        }
+        let changed = self.segments.back().is_none_or(|last| {
+            let old_abs = last.center_hz + last.offset_hz;
+            let new_abs = block.center_hz + block.offset_hz;
+            (old_abs - new_abs).abs() > 0.5
+        });
+        if changed {
+            self.segments.push_back(TuningSegment {
+                start_sample: start,
+                center_hz: block.center_hz,
+                offset_hz: block.offset_hz,
+            });
+        }
+        let end = start.saturating_add(block.samples.len() as u64);
+        while self.segments.len() > 1
+            && end.saturating_sub(self.segments[1].start_sample) > Self::MAX_RETENTION_SAMPLES
+        {
+            self.segments.pop_front();
+        }
+        while self.segments.len() > Self::MAX_SEGMENTS {
+            self.segments.pop_front();
+        }
+    }
+
+    /// Tuning in effect for `sample` (the nearest earlier segment; the first
+    /// segment for samples older than the retained history).
+    fn resolve(&self, sample: u64) -> Option<(f64, f64)> {
+        let first = self.segments.front()?;
+        let chosen = self
+            .segments
+            .iter()
+            .rev()
+            .find(|segment| segment.start_sample <= sample)
+            .unwrap_or(first);
+        Some((chosen.center_hz, chosen.offset_hz))
+    }
+}
+
+/// Relabel a packet with the tuning that was active when its signal audio was
+/// captured, instead of the block that completed decoding it.
+fn apply_tuning_history(packet: &mut DecodedPacket, tuning: &TuningHistory) {
+    let sample = (packet.stream_time_s.max(0.0) * AUDIO_RATE).round() as u64;
+    if let Some((center_hz, offset_hz)) = tuning.resolve(sample) {
+        packet.center_hz = center_hz;
+        packet.channel_offset_hz = offset_hz;
+    }
+}
+
 /// Emit flushed engine output with the same packet building and SNR fallback
 /// used by the live processing paths.
 #[allow(clippy::too_many_arguments)]
@@ -5647,6 +5729,7 @@ fn emit_flush_items(
     stats: &DecodeStats,
     events: &Sender<DecodedPacket>,
     recent: &mut std::collections::VecDeque<Instant>,
+    tuning: Option<&TuningHistory>,
 ) {
     let image_mode = matches!(
         mode,
@@ -5684,7 +5767,7 @@ fn emit_flush_items(
                     }
                 });
                 drop(history);
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, tuning);
             }
             FlushItem::Ax25(frame) => {
                 let mut packet = build_packet(
@@ -5699,7 +5782,7 @@ fn emit_flush_items(
                 packet.snr_db = snr_history
                     .lock()
                     .peak(packet.audio_start, packet.audio_start + packet.audio_len);
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, tuning);
             }
         }
     }
@@ -5718,8 +5801,12 @@ fn emit_packet(
     stats: &DecodeStats,
     events: &Sender<DecodedPacket>,
     recent: &mut std::collections::VecDeque<Instant>,
-    packet: DecodedPacket,
+    mut packet: DecodedPacket,
+    tuning: Option<&TuningHistory>,
 ) {
+    if let Some(tuning) = tuning {
+        apply_tuning_history(&mut packet, tuning);
+    }
     stats.frames.fetch_add(1, Ordering::Relaxed);
     if packet.corrected {
         stats.repaired.fetch_add(1, Ordering::Relaxed);
@@ -5747,6 +5834,7 @@ fn process_audio_block(
     next_id: &AtomicU64,
     snr_history: &parking_lot::Mutex<crate::dsp::SnrHistory>,
     channel_id: u32,
+    tuning: &TuningHistory,
 ) {
     match engine {
         DecodeEngine::WeFax(engine) => {
@@ -5768,7 +5856,7 @@ fn process_audio_block(
                         .lock()
                         .peak_in_channel(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Monitor(engine) => {
@@ -5789,7 +5877,7 @@ fn process_audio_block(
                     packet.snr_db = snr_history
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len);
-                    emit_packet(stats, events, recent, packet);
+                    emit_packet(stats, events, recent, packet, Some(tuning));
                 }
             }
         }
@@ -5811,7 +5899,7 @@ fn process_audio_block(
                 packet.snr_db = snr_history
                     .lock()
                     .peak(packet.audio_start, packet.audio_start + packet.audio_len);
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Text(engine) => {
@@ -5834,7 +5922,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Sstv(engine) => {
@@ -5859,7 +5947,7 @@ fn process_audio_block(
                         .lock()
                         .peak_in_channel(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Ft8(engine) => {
@@ -5881,7 +5969,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Ft4(engine) => {
@@ -5903,7 +5991,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Ft2(engine) => {
@@ -5925,7 +6013,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Fst4(engine) => {
@@ -5947,7 +6035,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Fst4w(engine) => {
@@ -5969,7 +6057,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Q65(engine) => {
@@ -5991,7 +6079,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Wspr(engine) => {
@@ -6013,7 +6101,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Wspr15(engine) => {
@@ -6035,7 +6123,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Jt9(engine) => {
@@ -6057,7 +6145,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Jt65(engine) => {
@@ -6079,7 +6167,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Jt4(engine) => {
@@ -6101,7 +6189,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Js8(engine) => {
@@ -6123,7 +6211,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Msk144(engine) => {
@@ -6145,7 +6233,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Olivia(engine) => {
@@ -6167,7 +6255,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Mt63(engine) => {
@@ -6189,7 +6277,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Throb(engine) => {
@@ -6211,7 +6299,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Hell(engine) => {
@@ -6233,7 +6321,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Apt(engine) => {
@@ -6255,7 +6343,7 @@ fn process_audio_block(
                         .lock()
                         .peak_in_channel(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
         DecodeEngine::Batch(batch) => {
@@ -6278,7 +6366,7 @@ fn process_audio_block(
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len)
                 });
-                emit_packet(stats, events, recent, packet);
+                emit_packet(stats, events, recent, packet, Some(tuning));
             }
         }
     }
@@ -6318,6 +6406,7 @@ pub fn spawn(
             let mut recent: std::collections::VecDeque<Instant> = Default::default();
             let mut last_center = 0.0;
             let mut last_offset = 0.0;
+            let mut tuning = TuningHistory::default();
 
             while !thread_stop.load(Ordering::Relaxed) {
                 let block = match rx.recv_timeout(Duration::from_millis(50)) {
@@ -6331,6 +6420,7 @@ pub fn spawn(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                tuning.observe(&block);
                 let cfg = thread_config.read().clone();
                 let channel_id = thread_channel_id.load(Ordering::Relaxed);
                 // Rebuild when any setting baked into the decoder changes,
@@ -6359,6 +6449,7 @@ pub fn spawn(
                             &thread_stats,
                             &events,
                             &mut recent,
+                            Some(&tuning),
                         );
                     }
                     engine = Some(DecodeEngine::for_config(&cfg, thread_sstv_live.as_ref()));
@@ -6384,6 +6475,7 @@ pub fn spawn(
                         &next_id,
                         &snr_history,
                         channel_id,
+                        &tuning,
                     );
                 }
             }
@@ -6394,6 +6486,7 @@ pub fn spawn(
             let cfg = thread_config.read().clone();
             let channel_id = thread_channel_id.load(Ordering::Relaxed);
             while let Ok(block) = rx.try_recv() {
+                tuning.observe(&block);
                 // Stop may arrive before the thread has processed its first
                 // block.  Initialize the engine here too so the final drain
                 // does not silently drop queued audio (and its final flush).
@@ -6420,6 +6513,7 @@ pub fn spawn(
                         &next_id,
                         &snr_history,
                         channel_id,
+                        &tuning,
                     );
                 }
             }
@@ -6448,6 +6542,7 @@ pub fn spawn(
                     &thread_stats,
                     &events,
                     &mut recent,
+                    Some(&tuning),
                 );
             }
         })
@@ -9938,6 +10033,7 @@ pub fn spawn_iq(
                         &thread_stats,
                         &events,
                         &mut recent,
+                        None,
                     );
                     engine = build_engine(&cfg);
                     engine_cfg = cfg.clone();
@@ -9977,7 +10073,7 @@ pub fn spawn_iq(
                     packet.snr_db = snr_history
                         .lock()
                         .peak(packet.audio_start, packet.audio_start + packet.audio_len);
-                    emit_packet(&thread_stats, &events, &mut recent, packet);
+                    emit_packet(&thread_stats, &events, &mut recent, packet, None);
                 }
             };
             while !thread_stop.load(Ordering::Relaxed) {
@@ -10025,6 +10121,7 @@ pub fn spawn_iq(
                 &thread_stats,
                 &events,
                 &mut recent,
+                None,
             );
         })
         .expect("spawn ADS-B decoder thread");
@@ -14309,6 +14406,70 @@ mod tests {
         assert_eq!(events.len(), 1, "expected one WSPR event, got {}", events.len());
         assert_eq!(events[0].summary, "K1ABC FN42 33");
         assert_eq!(events[0].source, "K1ABC");
+    }
+
+    #[test]
+    fn tuning_history_resolves_the_frequency_at_signal_time() {
+        let mut tuning = TuningHistory::default();
+        let block = |start: u64, center: f64, offset: f64| AudioBlock {
+            channel_id: 1,
+            start_sample: start,
+            samples: vec![0.0; 4_800],
+            center_hz: center,
+            offset_hz: offset,
+        };
+        tuning.observe(&block(0, 14_074_000.0, 0.0));
+        tuning.observe(&block(4_800, 14_074_000.0, 0.0));
+        tuning.observe(&block(9_600, 399_000_000.0, 0.0));
+        assert_eq!(tuning.resolve(1_000), Some((14_074_000.0, 0.0)));
+        assert_eq!(tuning.resolve(15_000), Some((399_000_000.0, 0.0)));
+        // Locked-VFO centre pan keeps the absolute frequency: no new segment.
+        tuning.observe(&block(14_400, 399_100_000.0, -100_000.0));
+        assert_eq!(tuning.resolve(14_000), Some((399_000_000.0, 0.0)));
+        // A restarted audio timeline drops stale history.
+        tuning.observe(&block(0, 144_800_000.0, 0.0));
+        assert_eq!(tuning.resolve(15_000), Some((144_800_000.0, 0.0)));
+    }
+
+    #[test]
+    fn decode_thread_keeps_tuning_of_audio_before_retune() {
+        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let snr = Arc::new(parking_lot::Mutex::new(crate::dsp::SnrHistory::new(1_800)));
+        let mut handle = spawn(
+            audio_rx,
+            event_tx,
+            DecodeConfig {
+                mode: DecodeMode::Acars,
+                ..Default::default()
+            },
+            snr,
+            4,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicU64::new(f64::NAN.to_bits())),
+            None,
+        );
+        // The ACARS burst arrives on 14.074 MHz, but the receiver is retuned
+        // before the 4 s window that completes decoding.  The packet must
+        // carry the old tuning where the signal was heard, not the new one.
+        for (index, chunk) in acars_audio().chunks(4_800).enumerate() {
+            let retuned = index >= 39; // block that completes the first 4 s window
+            audio_tx
+                .send(AudioBlock {
+                    channel_id: 4,
+                    start_sample: (index * 4_800) as u64,
+                    samples: chunk.to_vec(),
+                    center_hz: if retuned { 399_000_000.0 } else { 14_074_000.0 },
+                    offset_hz: 0.0,
+                })
+                .expect("audio queue");
+        }
+        let packet = event_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("batch packet emitted by the decode thread");
+        handle.stop();
+        assert_eq!(packet.mode, DecodeMode::Acars);
+        assert_eq!(packet.frequency_hz(), 14_074_000.0);
     }
 
     #[test]
