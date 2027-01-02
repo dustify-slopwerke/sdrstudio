@@ -1,7 +1,7 @@
 //! The studio window: hardware control, spectrum/waterfall, packet feed,
 //! station list, map and per-packet detail with replay.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -19,8 +19,9 @@ use crate::audio::{
     MonitorBus, MonitorClock, PlaybackState, StereoHistory,
 };
 use crate::decode::{
-    DabServiceChoice, DecodeConfig, DecodeHandle, DecodeMode, DecodedPacket, PacketParts,
-    ProtocolOptions, ProtocolRecord, RestoredProtocol,
+    DabServiceChoice, DecodeConfig, DecodeEvent, DecodeHandle, DecodeMode, DecodeSource,
+    DecodeSourceBase, DecodedPacket, EventSink, PacketParts, ProtocolOptions, ProtocolRecord,
+    RestoredProtocol,
 };
 use crate::dsp::engine::{ChannelConfig, ChannelSinks, DspConfig};
 use crate::dsp::{self, ChannelMetrics, SnrHistory, SpectrumSnapshot, WaterfallStore, load_f32};
@@ -424,6 +425,10 @@ struct SstvLiveView {
 
 struct ChannelUi {
     id: u32,
+    /// Permanent identity that survives channel removal and bit reuse.
+    uid: u64,
+    /// Runtime radio that owns this channel.
+    radio_id: u32,
     config: ChannelConfig,
     decode_cfg: DecodeConfig,
     metrics: Arc<ChannelMetrics>,
@@ -484,6 +489,7 @@ fn push_rds_log_entry(log: &mut Vec<RdsLogEntry>, entry: RdsLogEntry) {
 
 /// Map an RDS log/pending channel id through a dense-renumber map; `None`
 /// when the channel itself was removed.
+#[cfg_attr(not(test), allow(dead_code))]
 fn remap_rds_channel(id: u32, removed: u32, map: &BTreeMap<u32, u32>) -> Option<u32> {
     if id == removed {
         None
@@ -583,6 +589,154 @@ impl ChannelUi {
     }
 }
 
+
+/// Stored runtime + UI state for a non-active radio.  The active radio's
+/// fields live directly on [`StudioApp`]; switching the radio dropdown swaps
+/// this state with the active fields, leaving background sessions/DSP/
+/// decoders running untouched.
+struct RadioUnit {
+    id: u32,
+    label: String,
+    device_index: usize,
+    radio_cfg: RadioConfig,
+    dsp_cfg: DspConfig,
+    decode_cfg: DecodeConfig,
+    session: Option<RadioSession>,
+    dsp: Option<dsp::DspHandle>,
+    channels: Vec<ChannelUi>,
+    active_channel: u32,
+    pending_active_channel: Option<u32>,
+    initial_decode: BTreeMap<u32, DecodeConfig>,
+    recorder: Arc<Mutex<radio::RecorderControl>>,
+    session_is_playback: bool,
+    playback_finish_seen: bool,
+    schedule_playback_active: bool,
+    voice_queue: Arc<Mutex<VecDeque<f32>>>,
+    hifi_queue: HifiAudioQueue,
+    timeline_unix: Arc<AtomicU64>,
+    dab_services: BTreeMap<u32, Vec<DabServiceChoice>>,
+    dab_picker_filter: String,
+    voice_monitor_failed: bool,
+    colormap: Colormap,
+    view_span: Option<f64>,
+    view_offset_hz: f64,
+    peak_hold: bool,
+    paused: bool,
+    waterfall_tex: Option<egui::TextureHandle>,
+    waterfall_gen: u64,
+    waterfall_colormap: Colormap,
+    waterfall_tick: Instant,
+    waterfall_view: Option<(f64, f64, f64, f64, usize)>,
+    waterfall_cache: spectrum::WaterfallViewCache,
+    waterfall_px_width: usize,
+    diag_envelope_waterfall: Option<EnvelopeWaterfall>,
+    last_tune: Instant,
+    pending_pan_hz: f64,
+    scanning: bool,
+    scan_dwell_s: f64,
+    scan_next: Instant,
+    scan_seeking: bool,
+    auto_gain_ctl: AutoGain,
+    auto_gain_origin: Instant,
+    auto_gain_settle_at: Option<Instant>,
+    display_active: Arc<AtomicBool>,
+    last_error: Option<String>,
+}
+
+fn fresh_radio_unit(
+    id: u32,
+    label: String,
+    device_index: usize,
+    radio_cfg: RadioConfig,
+    dsp_cfg: DspConfig,
+    decode_cfg: DecodeConfig,
+) -> RadioUnit {
+    RadioUnit {
+        id,
+        label,
+        device_index,
+        radio_cfg,
+        dsp_cfg,
+        decode_cfg,
+        session: None,
+        dsp: None,
+        channels: Vec::new(),
+        active_channel: 0,
+        pending_active_channel: None,
+        initial_decode: BTreeMap::new(),
+        recorder: Arc::new(Mutex::new(radio::RecorderControl::default())),
+        session_is_playback: false,
+        playback_finish_seen: false,
+        schedule_playback_active: false,
+        voice_queue: Arc::new(Mutex::new(VecDeque::new())),
+        hifi_queue: Arc::new(Mutex::new(VecDeque::new())),
+        timeline_unix: Arc::new(AtomicU64::new(f64::NAN.to_bits())),
+        dab_services: BTreeMap::new(),
+        dab_picker_filter: String::new(),
+        voice_monitor_failed: false,
+        colormap: Colormap::Inferno,
+        view_span: None,
+        view_offset_hz: 0.0,
+        peak_hold: false,
+        paused: false,
+        waterfall_tex: None,
+        waterfall_gen: 0,
+        waterfall_colormap: Colormap::Inferno,
+        waterfall_tick: Instant::now(),
+        waterfall_view: None,
+        waterfall_cache: spectrum::WaterfallViewCache::default(),
+        waterfall_px_width: 2048,
+        diag_envelope_waterfall: None,
+        last_tune: Instant::now() - Duration::from_secs(1),
+        pending_pan_hz: 0.0,
+        scanning: false,
+        scan_dwell_s: 3.0,
+        scan_next: Instant::now(),
+        scan_seeking: false,
+        auto_gain_ctl: AutoGain::default(),
+        auto_gain_origin: Instant::now(),
+        auto_gain_settle_at: None,
+        display_active: Arc::new(AtomicBool::new(false)),
+        last_error: None,
+    }
+}
+
+fn shutdown_radio_unit(
+    unit: &mut RadioUnit,
+    channel_sinks: &Arc<Mutex<Vec<ChannelSinks>>>,
+) {
+    if let Some(mut session) = unit.session.take() {
+        session.stop();
+    }
+    if let Some(mut dsp) = unit.dsp.take() {
+        dsp.stop();
+    }
+    let ids: HashSet<u32> = unit.channels.iter().map(|c| c.id).collect();
+    for channel in &mut unit.channels {
+        channel.decoder.stop();
+    }
+    channel_sinks.lock().retain(|s| !ids.contains(&s.id));
+    unit.channels.clear();
+}
+
+fn stop_radio_unit_session(
+    unit: &mut RadioUnit,
+    channel_sinks: &Arc<Mutex<Vec<ChannelSinks>>>,
+) {
+    if let Some(mut session) = unit.session.take() {
+        session.stop();
+    }
+    if let Some(mut dsp) = unit.dsp.take() {
+        dsp.stop();
+    }
+    let ids: HashSet<u32> = unit.channels.iter().map(|c| c.id).collect();
+    for channel in &mut unit.channels {
+        channel.decoder.stop();
+    }
+    channel_sinks.lock().retain(|s| !ids.contains(&s.id));
+    unit.channels.clear();
+}
+
 pub struct StudioApp {
     devices: Vec<DeviceDescriptor>,
     device_index: usize,
@@ -592,8 +746,20 @@ pub struct StudioApp {
     decode_cfg: DecodeConfig,
     session: Option<RadioSession>,
     dsp: Option<dsp::DspHandle>,
-    events: Option<Receiver<DecodedPacket>>,
-    event_tx: Option<std::sync::mpsc::Sender<DecodedPacket>>,
+    events: Option<Receiver<DecodeEvent>>,
+    event_tx: Option<std::sync::mpsc::Sender<DecodeEvent>>,
+    /// Active radio identity and globally unique channel uids.
+    active_radio_id: u32,
+    next_radio_id: u32,
+    active_radio_label: String,
+    /// Background/stopped radios other than the active one.
+    radios: Vec<RadioUnit>,
+    /// True while the active radio's spectrum/waterfall is displayed.
+    display_active: Arc<AtomicBool>,
+    next_channel_uid: Arc<AtomicU64>,
+    /// Source snapshot for each decoded packet id (absent for restored and
+    /// APRS-IS packets).
+    packet_sources: HashMap<u64, DecodeSource>,
     channels: Vec<ChannelUi>,
     active_channel: u32,
     /// Active channel requested by a preset, applied when the session starts.
@@ -670,6 +836,8 @@ pub struct StudioApp {
     schedule_stop_at: Option<chrono::DateTime<chrono::Local>>,
     /// True while a scheduled IQ playback session is active.
     schedule_playback_active: bool,
+    /// Radio targeted by the currently armed scheduled recording.
+    schedule_target_radio: Option<u32>,
     /// One-shot status notification for natural IQ playback completion.
     playback_finish_seen: bool,
     /// Path typed into the IQ playback box.
@@ -903,6 +1071,10 @@ impl StudioApp {
                 wake_ctx.request_repaint();
             });
         let persisted = load_config();
+        let saved_radios = persisted
+            .as_ref()
+            .map(|p| p.saved_radios())
+            .unwrap_or_default();
         let (devices, notes) = radio::enumerate_devices();
         let device_index = persisted
             .as_ref()
@@ -1069,6 +1241,7 @@ impl StudioApp {
             monitor_paused.clone(),
             monitor_mask.clone(),
         );
+        let (app_event_tx, app_event_rx) = std::sync::mpsc::channel();
 
         let (restored, restored_dv) = load_session();
         let next_id = restored
@@ -1106,8 +1279,15 @@ impl StudioApp {
             decode_cfg,
             session: None,
             dsp: None,
-            events: None,
-            event_tx: None,
+            events: Some(app_event_rx),
+            event_tx: Some(app_event_tx),
+            active_radio_id: 1,
+            next_radio_id: 2,
+            active_radio_label: String::new(),
+            radios: Vec::new(),
+            display_active: Arc::new(AtomicBool::new(true)),
+            next_channel_uid: Arc::new(AtomicU64::new(1)),
+            packet_sources: HashMap::new(),
             channels: Vec::new(),
             active_channel: 0,
             pending_active_channel: None,
@@ -1185,6 +1365,7 @@ impl StudioApp {
             schedule_last_fire: String::new(),
             schedule_stop_at: None,
             schedule_playback_active: false,
+            schedule_target_radio: None,
             playback_finish_seen: false,
             iq_path: persisted
                 .as_ref()
@@ -1374,6 +1555,7 @@ impl StudioApp {
             app.follow_newest = saved.follow_newest;
             app.show_left = saved.show_left;
         }
+        app.restore_background_radios(&saved_radios);
         app.sync_freq_edit();
         app.sync_vfo_edit();
         app.auto_started = true;
@@ -1440,6 +1622,10 @@ impl StudioApp {
     // ------------------------------------------------------------------
 
     fn start_radio(&mut self) {
+        self.start_radio_mode(false);
+    }
+
+    fn start_radio_mode(&mut self, allow_empty_channels: bool) {
         // Keep each channel's live decoder settings (mode, A+, repair level)
         // and selected channel across restarts such as a sample-rate or
         // device change.
@@ -1470,8 +1656,9 @@ impl StudioApp {
             }
         };
         let label = format!("Receiving {}", device.name);
+        self.active_radio_label = device.name.clone();
         self.session_is_playback = false;
-        self.start_session(session, label, previous_decode);
+        self.start_session(session, label, previous_decode, allow_empty_channels);
     }
 
     /// Replay an IQ file through the same DSP and decoder fleet as a radio.
@@ -1519,8 +1706,13 @@ impl StudioApp {
                                 .unwrap_or_default(),
                             info.sample_rate_hz / 1000.0,
                         );
+                        self.active_radio_label = info
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "IQ file".to_owned());
                         self.session_is_playback = true;
-                        self.start_session(session, label, previous_decode);
+                        self.start_session(session, label, previous_decode, false);
                         true
                     }
                     Err(e) => {
@@ -1537,11 +1729,13 @@ impl StudioApp {
     }
 
     /// Hand a freshly started session to the DSP and decoder fleet.
+    #[allow(clippy::too_many_arguments)]
     fn start_session(
         &mut self,
         mut session: radio::RadioSession,
         status_msg: String,
         previous_decode: BTreeMap<u32, DecodeConfig>,
+        allow_empty_channels: bool,
     ) {
         let anchor = session
             .status
@@ -1555,12 +1749,20 @@ impl StudioApp {
 
         let spectrum = Arc::new(Mutex::new(SpectrumSnapshot::default()));
         let waterfall = Arc::new(Mutex::new(WaterfallStore::new(1024, 512)));
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let channel_sinks = Arc::new(Mutex::new(Vec::new()));
+        let event_tx = self.event_tx.clone().expect("event channel");
+        let channel_sinks = self.channel_sinks.clone();
+        let radio_id = self.active_radio_id;
+        let radio_label = self.active_radio_label.clone();
+        let playback = self.session_is_playback;
 
-        // Rebuild the decoder fleet for the configured channels.
+        // Rebuild the active radio's decoder fleet without disturbing
+        // background radios' channels/sinks.
+        let old_ids: HashSet<u32> = self.channels.iter().map(|c| c.id).collect();
+        channel_sinks.lock().retain(|s| !old_ids.contains(&s.id));
+        let old_uids: HashMap<u32, u64> =
+            self.channels.iter().map(|c| (c.id, c.uid)).collect();
         self.channels.clear();
-        if self.dsp_cfg.channels.is_empty() {
+        if self.dsp_cfg.channels.is_empty() && !allow_empty_channels {
             self.dsp_cfg.channels.push(ChannelConfig::default());
         }
         for cfg in self.dsp_cfg.channels.clone() {
@@ -1569,24 +1771,51 @@ impl StudioApp {
                 .cloned()
                 .or_else(|| self.initial_decode.get(&cfg.id).cloned())
                 .unwrap_or_else(|| self.decode_cfg.clone());
-            let channel = self.build_channel(cfg, decode_cfg, &event_tx, &channel_sinks, None);
+            let uid = old_uids
+                .get(&cfg.id)
+                .copied()
+                .unwrap_or_else(|| self.next_channel_uid.fetch_add(1, Ordering::Relaxed));
+            let channel = self.build_channel(
+                cfg,
+                decode_cfg,
+                &event_tx,
+                &channel_sinks,
+                None,
+                uid,
+                radio_id,
+                &radio_label,
+                playback,
+            );
             self.channels.push(channel);
         }
         self.reconcile_aux_channel_state();
         self.reset_channel_recording_positions();
-        self.active_channel = self.channels[0].id;
+        self.active_channel = self.channels.first().map(|c| c.id).unwrap_or(0);
         if let Some(id) = self.pending_active_channel.take()
             && self.channels.iter().any(|c| c.id == id)
         {
             self.active_channel = id;
         }
         // Keep the listener's mix across stream restarts (device/rate
-        // changes); channels that no longer exist drop out, and a fresh
-        // install defaults to the first channel.
+        // changes); only this radio's channel bits are re-evaluated so
+        // background radios keep their monitored channels.
         let ids: Vec<u32> = self.dsp_cfg.channels.iter().map(|c| c.id).collect();
         let preferred = self.monitor_mask.load(Ordering::Relaxed);
+        let active_bits: u64 = ids
+            .iter()
+            .filter(|id| **id < 64)
+            .fold(0u64, |mask, id| mask | (1u64 << id));
+        let kept_active = preferred & active_bits;
+        let other_mask = preferred & !active_bits;
+        let new_active = if kept_active != 0 {
+            kept_active
+        } else if other_mask == 0 && !ids.is_empty() {
+            1u64 << ids[0]
+        } else {
+            0
+        };
         self.monitor_mask
-            .store(monitor_mask_for(&ids, preferred), Ordering::Relaxed);
+            .store(other_mask | new_active, Ordering::Relaxed);
 
         let sinks = dsp::DspSinks {
             spectrum,
@@ -1599,7 +1828,7 @@ impl StudioApp {
             voice_audio: self.voice_queue.clone(),
             hifi_audio: Some(self.hifi_queue.clone()),
             mixer_feed: Some(self.monitor_mixer.register_feed()),
-            display_active: None,
+            display_active: Some(self.display_active.clone()),
             recorder: self.recorder.clone(),
         };
         self.dsp_cfg.center_hz = self.radio_cfg.center_hz;
@@ -1615,9 +1844,6 @@ impl StudioApp {
         self.auto_gain_origin = Instant::now();
         self.auto_gain_settle_at = None;
         self.dsp = Some(dsp);
-        self.channel_sinks = channel_sinks;
-        self.events = Some(event_rx);
-        self.event_tx = Some(event_tx);
         self.waterfall_tex = None;
         self.waterfall_gen = 0;
         self.waterfall_view = None;
@@ -1658,6 +1884,8 @@ impl StudioApp {
         let decode_cfg = self.channels[position].decode_cfg.clone();
         let packets = self.channels[position].packets;
         let heard = self.channels[position].heard.clone();
+        let old_uid = self.channels[position].uid;
+        let old_radio = self.channels[position].radio_id;
         let mut old = self.channels.remove(position);
         // Keep the audio/SNR histories on the DSP thread's existing sample
         // timeline.  The engine keeps counting audio samples across a decoder
@@ -1674,7 +1902,19 @@ impl StudioApp {
         // `build_channel` atomically replaces the channel's sink (old audio/IQ
         // sender dropped, new one installed), so the DSP thread never sees the
         // channel disappear and drop its timeline while the old decoder stops.
-        let mut channel = self.build_channel(config, decode_cfg, &event_tx, &sinks, Some(buffers));
+        let radio_label = self.active_radio_label.clone();
+        let playback = self.session_is_playback;
+        let mut channel = self.build_channel(
+            config,
+            decode_cfg,
+            &event_tx,
+            &sinks,
+            Some(buffers),
+            old_uid,
+            old_radio,
+            &radio_label,
+            playback,
+        );
         channel.packets = packets;
         channel.heard = heard;
         self.channels.insert(position, channel);
@@ -1682,14 +1922,28 @@ impl StudioApp {
         self.push_dsp_config();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_channel(
         &self,
         config: ChannelConfig,
         decode_cfg: DecodeConfig,
-        event_tx: &std::sync::mpsc::Sender<DecodedPacket>,
+        event_tx: &std::sync::mpsc::Sender<DecodeEvent>,
         channel_sinks: &Arc<Mutex<Vec<ChannelSinks>>>,
         reuse: Option<ChannelBuffers>,
+        uid: u64,
+        radio_id: u32,
+        radio_label: &str,
+        playback: bool,
     ) -> ChannelUi {
+        let event_sink = EventSink::Tagged {
+            tx: event_tx.clone(),
+            base: DecodeSourceBase {
+                radio_id,
+                radio_label: radio_label.to_owned(),
+                channel_uid: uid,
+                playback,
+            },
+        };
         let metrics = Arc::new(ChannelMetrics::default());
         let history = reuse
             .as_ref()
@@ -1742,7 +1996,7 @@ impl StudioApp {
             drop(audio_rx);
             crate::decode::spawn_iq(
                 iq_rx,
-                event_tx.clone(),
+                event_sink.clone(),
                 decode_cfg.clone(),
                 snr_history.clone(),
                 config.id,
@@ -1754,7 +2008,7 @@ impl StudioApp {
         } else {
             crate::decode::spawn(
                 audio_rx,
-                event_tx.clone(),
+                event_sink.clone(),
                 decode_cfg.clone(),
                 snr_history.clone(),
                 config.id,
@@ -1782,6 +2036,8 @@ impl StudioApp {
         }
         ChannelUi {
             id: config.id,
+            uid,
+            radio_id,
             config,
             decode_cfg,
             metrics,
@@ -1830,32 +2086,42 @@ impl StudioApp {
         if let Some(mut d) = self.dsp.take() {
             d.stop();
         }
+        let active_ids: HashSet<u32> = self.channels.iter().map(|c| c.id).collect();
         for channel in &mut self.channels {
             channel.decoder.stop();
         }
         // Decoders flush their final window while stopping; collect those
         // packets while the channel records still exist.
+        self.poll_background_radios();
         self.poll_events();
         self.channels.clear();
-        self.channel_sinks.lock().clear();
-        self.events = None;
-        self.event_tx = None;
+        self.channel_sinks
+            .lock()
+            .retain(|s| !active_ids.contains(&s.id));
     }
 
     fn rescan(&mut self) {
-        let selected_name = self
-            .devices
-            .get(self.device_index)
-            .map(|d| d.name.clone())
-            .unwrap_or_default();
+        let old_devices = self.devices.clone();
         let (devices, notes) = radio::enumerate_devices();
+        let remap = |old_index: usize, new: &[DeviceDescriptor]| -> usize {
+            let Some(old) = old_devices.get(old_index) else {
+                return 0;
+            };
+            new.iter()
+                .position(|d| {
+                    d.backend == old.backend
+                        && ((!old.serial.is_empty() && d.serial == old.serial)
+                            || d.name == old.name)
+                        && d.tuner == old.tuner
+                })
+                .unwrap_or_else(|| new.iter().position(|d| d.name == old.name).unwrap_or(0))
+        };
+        self.device_index = remap(self.device_index, &devices);
+        for unit in &mut self.radios {
+            unit.device_index = remap(unit.device_index, &devices);
+        }
         self.devices = devices;
         self.notes = notes;
-        self.device_index = self
-            .devices
-            .iter()
-            .position(|d| d.name == selected_name)
-            .unwrap_or(0);
     }
 
     fn running(&self) -> bool {
@@ -1866,6 +2132,445 @@ impl StudioApp {
 
     fn active(&self) -> Option<&ChannelUi> {
         self.channels.iter().find(|c| c.id == self.active_channel)
+    }
+
+    /// Every channel across the active radio and all background radios.
+    fn all_channels(&self) -> impl Iterator<Item = &ChannelUi> {
+        self.channels
+            .iter()
+            .chain(self.radios.iter().flat_map(|r| r.channels.iter()))
+    }
+
+    fn all_channel_count(&self) -> usize {
+        self.channels.len() + self.radios.iter().map(|r| r.channels.len()).sum::<usize>()
+    }
+
+    fn channel_by_id_any(&self, id: u32) -> Option<&ChannelUi> {
+        self.channels
+            .iter()
+            .find(|c| c.id == id)
+            .or_else(|| {
+                self.radios
+                    .iter()
+                    .find_map(|r| r.channels.iter().find(|c| c.id == id))
+            })
+    }
+
+    #[allow(dead_code)]
+    fn channel_by_uid(&self, uid: u64) -> Option<&ChannelUi> {
+        self.channels
+            .iter()
+            .find(|c| c.uid == uid)
+            .or_else(|| {
+                self.radios
+                    .iter()
+                    .find_map(|r| r.channels.iter().find(|c| c.uid == uid))
+            })
+    }
+
+    fn used_channel_ids(&self) -> Vec<u32> {
+        self.all_channels().map(|c| c.id).collect()
+    }
+
+    /// Move the active radio's state into a stored unit (leaving fresh
+    /// placeholder values on the active fields).
+    fn stash_active_radio(&mut self) -> RadioUnit {
+        let id = self.active_radio_id;
+        let label = std::mem::take(&mut self.active_radio_label);
+        let display_active = std::mem::replace(
+            &mut self.display_active,
+            Arc::new(AtomicBool::new(false)),
+        );
+        display_active.store(false, Ordering::Relaxed);
+        RadioUnit {
+            id,
+            label,
+            device_index: self.device_index,
+            radio_cfg: std::mem::take(&mut self.radio_cfg),
+            dsp_cfg: std::mem::take(&mut self.dsp_cfg),
+            decode_cfg: std::mem::take(&mut self.decode_cfg),
+            session: self.session.take(),
+            dsp: self.dsp.take(),
+            channels: std::mem::take(&mut self.channels),
+            active_channel: std::mem::replace(&mut self.active_channel, 0),
+            pending_active_channel: self.pending_active_channel.take(),
+            initial_decode: std::mem::take(&mut self.initial_decode),
+            recorder: std::mem::replace(
+                &mut self.recorder,
+                Arc::new(Mutex::new(radio::RecorderControl::default())),
+            ),
+            session_is_playback: std::mem::replace(&mut self.session_is_playback, false),
+            playback_finish_seen: std::mem::replace(&mut self.playback_finish_seen, false),
+            schedule_playback_active: std::mem::replace(
+                &mut self.schedule_playback_active,
+                false,
+            ),
+            voice_queue: std::mem::replace(
+                &mut self.voice_queue,
+                Arc::new(Mutex::new(VecDeque::new())),
+            ),
+            hifi_queue: std::mem::replace(
+                &mut self.hifi_queue,
+                Arc::new(Mutex::new(VecDeque::new())),
+            ),
+            timeline_unix: std::mem::replace(
+                &mut self.timeline_unix,
+                Arc::new(AtomicU64::new(f64::NAN.to_bits())),
+            ),
+            dab_services: std::mem::take(&mut self.dab_services),
+            dab_picker_filter: std::mem::take(&mut self.dab_picker_filter),
+            voice_monitor_failed: std::mem::replace(&mut self.voice_monitor_failed, false),
+            colormap: std::mem::replace(&mut self.colormap, Colormap::Inferno),
+            view_span: self.view_span.take(),
+            view_offset_hz: std::mem::replace(&mut self.view_offset_hz, 0.0),
+            peak_hold: std::mem::replace(&mut self.peak_hold, false),
+            paused: std::mem::replace(&mut self.paused, false),
+            waterfall_tex: self.waterfall_tex.take(),
+            waterfall_gen: std::mem::replace(&mut self.waterfall_gen, 0),
+            waterfall_colormap: std::mem::replace(
+                &mut self.waterfall_colormap,
+                Colormap::Inferno,
+            ),
+            waterfall_tick: std::mem::replace(&mut self.waterfall_tick, Instant::now()),
+            waterfall_view: self.waterfall_view.take(),
+            waterfall_cache: std::mem::replace(
+                &mut self.waterfall_cache,
+                spectrum::WaterfallViewCache::default(),
+            ),
+            waterfall_px_width: std::mem::replace(&mut self.waterfall_px_width, 2048),
+            diag_envelope_waterfall: self.diag_envelope_waterfall.take(),
+            last_tune: std::mem::replace(
+                &mut self.last_tune,
+                Instant::now() - Duration::from_secs(1),
+            ),
+            pending_pan_hz: std::mem::replace(&mut self.pending_pan_hz, 0.0),
+            scanning: std::mem::replace(&mut self.scanning, false),
+            scan_dwell_s: std::mem::replace(&mut self.scan_dwell_s, 3.0),
+            scan_next: std::mem::replace(&mut self.scan_next, Instant::now()),
+            scan_seeking: std::mem::replace(&mut self.scan_seeking, false),
+            auto_gain_ctl: std::mem::replace(&mut self.auto_gain_ctl, AutoGain::default()),
+            auto_gain_origin: std::mem::replace(&mut self.auto_gain_origin, Instant::now()),
+            auto_gain_settle_at: self.auto_gain_settle_at.take(),
+            display_active,
+            last_error: self.last_error.take(),
+        }
+    }
+
+    /// Make a stored unit the active radio.
+    fn install_radio(&mut self, unit: RadioUnit) {
+        self.active_radio_id = unit.id;
+        self.active_radio_label = unit.label;
+        self.device_index = unit.device_index;
+        self.radio_cfg = unit.radio_cfg;
+        self.dsp_cfg = unit.dsp_cfg;
+        self.decode_cfg = unit.decode_cfg;
+        self.session = unit.session;
+        self.dsp = unit.dsp;
+        self.channels = unit.channels;
+        self.active_channel = unit.active_channel;
+        self.pending_active_channel = unit.pending_active_channel;
+        self.initial_decode = unit.initial_decode;
+        self.recorder = unit.recorder;
+        self.session_is_playback = unit.session_is_playback;
+        self.playback_finish_seen = unit.playback_finish_seen;
+        self.schedule_playback_active = unit.schedule_playback_active;
+        self.voice_queue = unit.voice_queue;
+        self.hifi_queue = unit.hifi_queue;
+        self.timeline_unix = unit.timeline_unix;
+        self.dab_services = unit.dab_services;
+        self.dab_picker_filter = unit.dab_picker_filter;
+        self.voice_monitor_failed = unit.voice_monitor_failed;
+        self.colormap = unit.colormap;
+        self.view_span = unit.view_span;
+        self.view_offset_hz = unit.view_offset_hz;
+        self.peak_hold = unit.peak_hold;
+        self.paused = unit.paused;
+        self.waterfall_tex = unit.waterfall_tex;
+        self.waterfall_gen = unit.waterfall_gen;
+        self.waterfall_colormap = unit.waterfall_colormap;
+        self.waterfall_tick = unit.waterfall_tick;
+        self.waterfall_view = unit.waterfall_view;
+        self.waterfall_cache = unit.waterfall_cache;
+        self.waterfall_px_width = unit.waterfall_px_width;
+        self.diag_envelope_waterfall = unit.diag_envelope_waterfall;
+        self.last_tune = unit.last_tune;
+        self.pending_pan_hz = unit.pending_pan_hz;
+        self.scanning = unit.scanning;
+        self.scan_dwell_s = unit.scan_dwell_s;
+        self.scan_next = unit.scan_next;
+        self.scan_seeking = unit.scan_seeking;
+        self.auto_gain_ctl = unit.auto_gain_ctl;
+        self.auto_gain_origin = unit.auto_gain_origin;
+        self.auto_gain_settle_at = unit.auto_gain_settle_at;
+        self.display_active = unit.display_active;
+        if let Some(error) = unit.last_error {
+            self.last_error = Some(error);
+        }
+        self.sstv_packet_tex = None;
+        self.sstv_live_tex = None;
+        self.sstv_live_view = None;
+        self.sync_freq_edit();
+        self.sync_vfo_edit();
+    }
+
+    /// Switch which radio is displayed/controlled without retuning or
+    /// restarting any radio.  Returns false if `id` is not a known radio.
+    fn switch_active_radio(&mut self, id: u32) -> bool {
+        if id == self.active_radio_id {
+            return true;
+        }
+        let Some(position) = self.radios.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        let old = self.stash_active_radio();
+        let target = self.radios.remove(position);
+        self.install_radio(target);
+        self.radios.push(old);
+        self.display_active.store(true, Ordering::Relaxed);
+        for unit in &self.radios {
+            unit.display_active.store(false, Ordering::Relaxed);
+        }
+        if let Some(state) = self.playback.try_lock().as_mut() {
+            state.samples.clear();
+            state.pos = 0;
+            state.active = false;
+        }
+        self.playing = None;
+        self.playing_wav = None;
+        self.monitor_paused.store(false, Ordering::Relaxed);
+        self.status_msg = format!("Switched to radio {}", self.active_radio_label);
+        self.status_until = Instant::now() + Duration::from_secs(3);
+        true
+    }
+
+    /// Start a new radio on a device from the enumeration list and make it
+    /// the active one.  Existing radios keep running in the background.
+    fn add_radio(&mut self, device_index: usize) -> bool {
+        let Some(device) = self.devices.get(device_index).cloned() else {
+            return false;
+        };
+        if radio::device_in_use(&device) {
+            self.notify(format!("{} is already in use by another radio", device.name));
+            return false;
+        }
+        let old = self.stash_active_radio();
+        self.radios.push(old);
+        let id = self.next_radio_id;
+        self.next_radio_id = self.next_radio_id.saturating_add(1);
+        let radio_cfg = RadioConfig::default();
+        let dsp_cfg = DspConfig {
+            center_hz: radio_cfg.center_hz,
+            channels: Vec::new(),
+            ..DspConfig::default()
+        };
+        let unit = fresh_radio_unit(
+            id,
+            device.name.clone(),
+            device_index,
+            radio_cfg,
+            dsp_cfg,
+            DecodeConfig::default(),
+        );
+        self.install_radio(unit);
+        self.display_active.store(true, Ordering::Relaxed);
+        self.start_radio_mode(true);
+        self.session.is_some()
+    }
+
+    /// Remove a radio (stopping its session/decoders and freeing its channel
+    /// bits).  The last remaining radio is never removed.  Returns false if
+    /// `id` is unknown or is the only radio.
+    fn remove_radio(&mut self, id: u32) -> bool {
+        if id == self.active_radio_id {
+            if self.radios.is_empty() {
+                return false;
+            }
+            let ids: Vec<u32> = self.channels.iter().map(|c| c.id).collect();
+            self.stop_radio();
+            self.cleanup_removed_channel_side_tables(&ids);
+            let next = self.radios.remove(0);
+            self.install_radio(next);
+            self.display_active.store(true, Ordering::Relaxed);
+            for unit in &self.radios {
+                unit.display_active.store(false, Ordering::Relaxed);
+            }
+            true
+        } else if let Some(position) = self.radios.iter().position(|r| r.id == id) {
+            let mut unit = self.radios.remove(position);
+            let ids: Vec<u32> = unit.channels.iter().map(|c| c.id).collect();
+            shutdown_radio_unit(&mut unit, &self.channel_sinks);
+            self.cleanup_removed_channel_side_tables(&ids);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop per-channel auxiliary state belonging to removed channel bits.
+    fn cleanup_removed_channel_side_tables(&mut self, ids: &[u32]) {
+        let removed: HashSet<u32> = ids.iter().copied().collect();
+        for id in ids {
+            self.set_monitor(*id, false);
+            self.initial_decode.remove(id);
+            if let Some((mut recording, _)) = self.channel_recordings.remove(id) {
+                recording.stop();
+            }
+            self.voice_writers.remove(id);
+            self.rds_pending.remove(id);
+            self.rds_logged.remove(id);
+            self.dab_services.remove(id);
+            if self.feed_channel == Some(*id) {
+                self.feed_channel = None;
+            }
+        }
+        for packet in &mut self.packets {
+            if removed.contains(&packet.channel_id) {
+                packet.channel_id = 0;
+                packet.replay_valid = false;
+            }
+        }
+        for station in self.stations.values_mut() {
+            if station.channel_id != APRS_IS_CHANNEL && removed.contains(&station.channel_id) {
+                station.channel_id = 0;
+            }
+        }
+        for object in self.objects.values_mut() {
+            if object.channel_id != APRS_IS_CHANNEL && removed.contains(&object.channel_id) {
+                object.channel_id = 0;
+            }
+        }
+        for entry in &mut self.rds_log {
+            if removed.contains(&entry.channel_id) {
+                entry.channel_id = 0;
+            }
+        }
+        save_rds_log(&self.rds_log);
+    }
+
+    /// Recreate background (stopped) radios from saved per-radio entries.
+    /// The active radio (saved entry 0) is restored by the flat config path.
+    fn restore_background_radios(&mut self, saved: &[PersistedRadio]) {
+        if saved.len() <= 1 {
+            return;
+        }
+        let mut used: Vec<u32> = self.dsp_cfg.channels.iter().map(|c| c.id).collect();
+        for radio in saved.iter().skip(1) {
+            let mut found = false;
+            let device_index = match self.devices.iter().position(|d| {
+                (!radio.device_serial.is_empty() && d.serial == radio.device_serial)
+                    || (!radio.device.is_empty()
+                        && (d.name.contains(&radio.device) || d.serial == radio.device))
+            }) {
+                Some(index) => {
+                    found = true;
+                    index
+                }
+                None => 0,
+            };
+            let radio_cfg = radio.radio_config();
+            let mut channels = Vec::new();
+            let mut initial_decode = BTreeMap::new();
+            let mut id_map: HashMap<u32, u32> = HashMap::new();
+            for (index, saved_ch) in radio.channels.iter().enumerate() {
+                let id = next_free_channel_id(&used);
+                used.push(id);
+                let mut config = saved_ch.config();
+                let saved_id = config.id;
+                config.id = id;
+                id_map.insert(saved_id, id);
+                id_map.entry((index + 1) as u32).or_insert(id);
+                initial_decode.insert(id, saved_ch.decode_config());
+                channels.push(config);
+            }
+            let active_channel = radio
+                .active_channel
+                .and_then(|id| id_map.get(&id).copied())
+                .or_else(|| channels.first().map(|c| c.id))
+                .unwrap_or(0);
+            let mut monitored_mask = 0u64;
+            for saved_id in &radio.monitored_channels {
+                if let Some(id) = id_map.get(saved_id) {
+                    monitored_mask |= 1u64 << id;
+                }
+            }
+            let dsp_cfg = DspConfig {
+                channels,
+                volume: self
+                    .dsp_cfg
+                    .volume,
+                center_hz: radio_cfg.center_hz,
+                fft_size: if radio.fft_size >= 256 {
+                    radio.fft_size
+                } else {
+                    4096
+                },
+                rows_per_second: if radio.rows_per_second > 0.0 {
+                    radio.rows_per_second
+                } else {
+                    35.0
+                },
+                spectrum_smoothing: if radio.spectrum_smoothing > 0.0 {
+                    radio.spectrum_smoothing.clamp(0.01, 1.0)
+                } else {
+                    0.30
+                },
+            };
+            let label = if !radio.label.is_empty() {
+                radio.label.clone()
+            } else {
+                self.devices
+                    .get(device_index)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| radio.device.clone())
+            };
+            let id = self.next_radio_id;
+            self.next_radio_id = self.next_radio_id.saturating_add(1);
+            let mut unit = fresh_radio_unit(
+                id,
+                label,
+                device_index,
+                radio_cfg,
+                dsp_cfg,
+                DecodeConfig::default(),
+            );
+            unit.initial_decode = initial_decode;
+            unit.active_channel = active_channel;
+            unit.view_span = radio.view_span_hz;
+            unit.view_offset_hz = radio.view_offset_hz;
+            unit.peak_hold = radio.peak_hold;
+            unit.colormap = colormap_from_name(&radio.colormap).unwrap_or(Colormap::Inferno);
+            unit.waterfall_colormap = unit.colormap;
+            unit.scan_dwell_s = radio.scan_dwell_s.clamp(0.5, 30.0);
+            if !found && !self.devices.is_empty() {
+                unit.last_error = Some(format!(
+                    "Saved device \"{}\" not found — choose a device and press START",
+                    radio.device
+                ));
+            }
+            self.monitor_mask
+                .fetch_or(monitored_mask, Ordering::Relaxed);
+            self.radios.push(unit);
+        }
+    }
+
+    /// Poll background radios for completion/errors so a hidden stream never
+    /// fails silently.
+    fn poll_background_radios(&mut self) {
+        for unit in &mut self.radios {
+            if let Some(session) = &unit.session {
+                if let Some(error) = session.status.take_error() {
+                    unit.last_error = Some(error);
+                }
+                if unit.session_is_playback
+                    && session.status.finished.load(Ordering::Relaxed)
+                    && !unit.playback_finish_seen
+                {
+                    unit.playback_finish_seen = true;
+                    unit.last_error =
+                        Some(format!("IQ playback finished: {}", unit.label));
+                }
+            }
+        }
     }
 
     /// DVB-T hub for the multiplex currently being viewed: the active
@@ -2080,7 +2785,7 @@ impl StudioApp {
     }
 
     fn add_channel(&mut self, offset_hz: f64, mode: DecodeMode) {
-        if self.channels.len() >= MAX_DECODERS {
+        if self.all_channel_count() >= MAX_DECODERS {
             self.status_msg = format!("Maximum of {MAX_DECODERS} simultaneous decoders");
             self.status_until = Instant::now() + Duration::from_secs(3);
             return;
@@ -2088,7 +2793,7 @@ impl StudioApp {
         let Some(event_tx) = self.event_tx.clone() else {
             return;
         };
-        let used: Vec<u32> = self.channels.iter().map(|channel| channel.id).collect();
+        let used = self.used_channel_ids();
         let id = next_free_channel_id(&used);
         let base = self.active_cfg();
         let max = self.max_channel_offset();
@@ -2124,12 +2829,20 @@ impl StudioApp {
             decode_cfg.aplus = true;
         }
         self.initial_decode.insert(id, decode_cfg.clone());
+        let uid = self.next_channel_uid.fetch_add(1, Ordering::Relaxed);
+        let radio_id = self.active_radio_id;
+        let radio_label = self.active_radio_label.clone();
+        let playback = self.session_is_playback;
         let channel = self.build_channel(
             config.clone(),
             decode_cfg,
             &event_tx,
             &self.channel_sinks,
             None,
+            uid,
+            radio_id,
+            &radio_label,
+            playback,
         );
         self.dsp_cfg.channels.push(config);
         self.channels.push(channel);
@@ -2166,9 +2879,16 @@ impl StudioApp {
                 self.sync_vfo_edit();
             }
             if self.channels.is_empty() {
-                self.monitor_mask.store(0, Ordering::Relaxed);
+                let active_bits: u64 = self
+                    .radios
+                    .iter()
+                    .flat_map(|r| r.channels.iter())
+                    .filter(|c| c.id < 64)
+                    .fold(0u64, |mask, c| mask | (1u64 << c.id));
+                let keep = self.monitor_mask.load(Ordering::Relaxed) & active_bits;
+                self.monitor_mask.store(keep, Ordering::Relaxed);
             }
-            self.renumber_channels(id);
+            self.cleanup_removed_channel_side_tables(&[id]);
             self.push_dsp_config();
             self.selected = None;
             self.status_msg = if self.channels.is_empty() {
@@ -2177,127 +2897,6 @@ impl StudioApp {
                 format!("Removed decoder CH{id}")
             };
             self.status_until = Instant::now() + Duration::from_secs(3);
-        }
-    }
-
-    /// Keep channel numbers dense (CH1..CHn) after a removal so the UI never
-    /// shows gaps like CH2/CH3 without a CH1.  Every id-keyed side table is
-    /// remapped: DSP configs and sinks, the monitor mask, decoder threads
-    /// (their packets carry the live id), queued voice writers and decoded
-    /// packets.  Packets from the removed channel are detached (id 0) so
-    /// they cannot borrow the shifted channel's label or audio history.
-    fn renumber_channels(&mut self, removed: u32) {
-        let mut map: BTreeMap<u32, u32> = BTreeMap::new();
-        for (index, channel) in self.channels.iter_mut().enumerate() {
-            let id = (index + 1) as u32;
-            if channel.id != id {
-                map.insert(channel.id, id);
-            }
-            channel.id = id;
-            channel.config.id = id;
-            channel.decoder.set_channel_id(id);
-        }
-        for cfg in &mut self.dsp_cfg.channels {
-            if let Some(&id) = map.get(&cfg.id) {
-                cfg.id = id;
-            }
-        }
-        for sink in self.channel_sinks.lock().iter_mut() {
-            if let Some(&id) = map.get(&sink.id) {
-                sink.id = id;
-            }
-        }
-        let old_mask = self.monitor_mask.load(Ordering::Relaxed);
-        let mut new_mask = 0u64;
-        for id in 1..64u32 {
-            if old_mask & (1u64 << id) == 0 {
-                continue;
-            }
-            let mapped = map.get(&id).copied().unwrap_or(id);
-            if mapped != removed && mapped < 64 {
-                new_mask |= 1u64 << mapped;
-            }
-        }
-        self.monitor_mask.store(new_mask, Ordering::Relaxed);
-        if let Some(&id) = map.get(&self.active_channel) {
-            self.active_channel = id;
-        }
-        if let Some(id) = self.feed_channel {
-            self.feed_channel = if id == removed {
-                None
-            } else {
-                Some(map.get(&id).copied().unwrap_or(id))
-            };
-        }
-        let pending = std::mem::take(&mut self.rds_pending);
-        for (old, state) in pending {
-            if let Some(new) = remap_rds_channel(old, removed, &map) {
-                self.rds_pending.insert(new, state);
-            }
-        }
-        let logged = std::mem::take(&mut self.rds_logged);
-        for (old, text) in logged {
-            if let Some(new) = remap_rds_channel(old, removed, &map) {
-                self.rds_logged.insert(new, text);
-            }
-        }
-        let dab_services = std::mem::take(&mut self.dab_services);
-        for (old, services) in dab_services {
-            let mapped = map.get(&old).copied().unwrap_or(old);
-            if mapped != removed {
-                self.dab_services.insert(mapped, services);
-            }
-        }
-        for entry in &mut self.rds_log {
-            entry.channel_id = remap_rds_channel(entry.channel_id, removed, &map).unwrap_or(0);
-        }
-        save_rds_log(&self.rds_log);
-        let old_decode = std::mem::take(&mut self.initial_decode);
-        for (old, cfg) in old_decode {
-            let mapped = map.get(&old).copied().unwrap_or(old);
-            if mapped != removed {
-                self.initial_decode.insert(mapped, cfg);
-            }
-        }
-        if self.active_channel == removed {
-            self.active_channel = self.channels.first().map(|c| c.id).unwrap_or(0);
-        }
-        let writers = std::mem::take(&mut self.voice_writers);
-        for (old, writer) in writers {
-            let mapped = map.get(&old).copied().unwrap_or(old);
-            if mapped != removed {
-                self.voice_writers.insert(mapped, writer);
-            }
-        }
-        let recordings = std::mem::take(&mut self.channel_recordings);
-        for (old, (mut recording, next_sample)) in recordings {
-            let mapped = map.get(&old).copied().unwrap_or(old);
-            if mapped != removed {
-                self.channel_recordings
-                    .insert(mapped, (recording, next_sample));
-            } else {
-                recording.stop();
-            }
-        }
-        for packet in &mut self.packets {
-            if let Some(&id) = map.get(&packet.channel_id) {
-                packet.channel_id = id;
-            } else if packet.channel_id == removed {
-                packet.channel_id = 0;
-                packet.replay_valid = false;
-            }
-        }
-        for station in self.stations.values_mut() {
-            if station.channel_id != APRS_IS_CHANNEL {
-                station.channel_id =
-                    remap_rds_channel(station.channel_id, removed, &map).unwrap_or(0);
-            }
-        }
-        for object in self.objects.values_mut() {
-            if object.channel_id != APRS_IS_CHANNEL {
-                object.channel_id =
-                    remap_rds_channel(object.channel_id, removed, &map).unwrap_or(0);
-            }
         }
     }
 
@@ -2408,26 +3007,47 @@ impl StudioApp {
         let mut configs = Vec::with_capacity(preset.channels.len());
         let mut mask = 0u64;
         self.initial_decode.clear();
+        // Preset channel bits are allocated globally unique so they never
+        // collide with a background radio's decoders.
+        let mut reserved: HashSet<u32> = self
+            .radios
+            .iter()
+            .flat_map(|r| r.channels.iter().map(|c| c.id))
+            .collect();
+        let mut id_map: HashMap<u32, u32> = HashMap::new();
         for (index, saved) in preset.channels.iter().enumerate() {
             let mut config = saved.config();
-            // Dense CH1..CHn numbering; the fleet is rebuilt below so no
-            // old id-keyed state survives the swap.
-            config.id = (index + 1) as u32;
-            if config.id < 64 && preset.monitored.get(index).copied().unwrap_or(false) {
-                mask |= 1u64 << config.id;
+            let saved_id = config.id;
+            let preferred = (index + 1) as u32;
+            let id = if preferred < 64 && !reserved.contains(&preferred) {
+                preferred
+            } else {
+                let _ = &reserved;
+                let used: Vec<u32> = reserved.iter().copied().collect();
+                next_free_channel_id(&used)
+            };
+            config.id = id;
+            reserved.insert(id);
+            id_map.insert(saved_id, id);
+            id_map.insert((index + 1) as u32, id);
+            if preset.monitored.get(index).copied().unwrap_or(false) {
+                mask |= 1u64 << id;
             }
-            self.initial_decode.insert(config.id, saved.decode_config());
+            self.initial_decode.insert(id, saved.decode_config());
             configs.push(config);
         }
         if configs.is_empty() {
             let mut config = ChannelConfig::default();
-            config.id = 1;
+            let used: Vec<u32> = reserved.iter().copied().collect();
+            let id = next_free_channel_id(&used);
+            config.id = id;
             self.initial_decode
                 .insert(config.id, self.decode_cfg.clone());
             configs.push(config);
         }
         let desired_active = preset
             .active_channel
+            .and_then(|id| id_map.get(&id).copied())
             .filter(|&id| configs.iter().any(|c| c.id == id));
         if mask == 0 && preset.monitored.is_empty() {
             // Presets saved before multi-channel monitoring listened to the
@@ -2436,7 +3056,14 @@ impl StudioApp {
         }
         let rate_changed = preset.sample_rate > 0.0
             && (self.radio_cfg.sample_rate - preset.sample_rate).abs() > 1.0;
-        self.monitor_mask.store(mask, Ordering::Relaxed);
+        let background_bits: u64 = self
+            .radios
+            .iter()
+            .flat_map(|r| r.channels.iter())
+            .filter(|c| c.id < 64)
+            .fold(0u64, |m, c| m | (1u64 << c.id));
+        self.monitor_mask
+            .store(background_bits | mask, Ordering::Relaxed);
         self.dsp_cfg.channels = configs;
         self.radio_cfg.center_hz = preset.center_hz;
         if preset.sample_rate > 0.0 {
@@ -2492,13 +3119,17 @@ impl StudioApp {
 
     /// Swap the decoder fleet in place while the SDR keeps streaming.
     fn replace_decoders_live(&mut self) {
-        // Detach the DSP sinks first so the still-running DSP thread stops
-        // feeding IQ blocks to decoders that are being joined.
-        self.channel_sinks.lock().clear();
+        // Detach the active radio's DSP sinks first so the still-running DSP
+        // thread stops feeding IQ blocks to decoders that are being joined;
+        // background radios keep their sinks.
+        let old_ids: std::collections::BTreeSet<u32> =
+            self.channels.iter().map(|c| c.id).collect();
+        self.channel_sinks
+            .lock()
+            .retain(|s| !old_ids.contains(&s.id));
         for channel in &mut self.channels {
             channel.decoder.stop();
         }
-        let old_ids: std::collections::BTreeSet<u32> = self.channels.iter().map(|c| c.id).collect();
         // Collect the final windows the stopped decoders flushed.
         self.poll_events();
         self.channels.clear();
@@ -2540,7 +3171,21 @@ impl StudioApp {
                 .get(&config.id)
                 .cloned()
                 .unwrap_or_else(|| self.decode_cfg.clone());
-            let channel = self.build_channel(config, decode, &event_tx, &self.channel_sinks, None);
+            let uid = self.next_channel_uid.fetch_add(1, Ordering::Relaxed);
+            let radio_id = self.active_radio_id;
+            let radio_label = self.active_radio_label.clone();
+            let playback = self.session_is_playback;
+            let channel = self.build_channel(
+                config,
+                decode,
+                &event_tx,
+                &self.channel_sinks,
+                None,
+                uid,
+                radio_id,
+                &radio_label,
+                playback,
+            );
             self.channels.push(channel);
         }
         self.reset_channel_recording_positions();
@@ -2664,10 +3309,42 @@ impl StudioApp {
     }
 
     fn channel_history(&self, id: u32) -> Option<Arc<Mutex<AudioHistory>>> {
-        self.channels
+        self.channel_by_id_any(id).map(|c| c.history.clone())
+    }
+
+    fn channel_by_id_any_mut(&mut self, id: u32) -> Option<&mut ChannelUi> {
+        if let Some(position) = self.channels.iter().position(|c| c.id == id) {
+            return Some(&mut self.channels[position]);
+        }
+        for unit in &mut self.radios {
+            if let Some(position) = unit.channels.iter().position(|c| c.id == id) {
+                return Some(&mut unit.channels[position]);
+            }
+        }
+        None
+    }
+
+    fn voice_queue_for_channel(&self, channel_id: u32) -> Arc<Mutex<VecDeque<f32>>> {
+        if self.channels.iter().any(|c| c.id == channel_id) {
+            return self.voice_queue.clone();
+        }
+        for unit in &self.radios {
+            if unit.channels.iter().any(|c| c.id == channel_id) {
+                return unit.voice_queue.clone();
+            }
+        }
+        self.voice_queue.clone()
+    }
+
+    fn radio_label_for(&self, radio_id: u32) -> String {
+        if radio_id == self.active_radio_id {
+            return self.active_radio_label.clone();
+        }
+        self.radios
             .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.history.clone())
+            .find(|r| r.id == radio_id)
+            .map(|r| r.label.clone())
+            .unwrap_or_default()
     }
 
     fn max_channel_offset(&self) -> f64 {
@@ -3202,12 +3879,11 @@ impl StudioApp {
         }
         if wants_monitor {
             let volume = self
-                .channels
-                .iter()
-                .find(|channel| channel.id == packet.channel_id)
+                .channel_by_id_any(packet.channel_id)
                 .map(|channel| channel.config.monitor_volume.clamp(0.0, 2.0))
                 .unwrap_or(1.0);
-            let mut queue = self.voice_queue.lock();
+            let queue_arc = self.voice_queue_for_channel(packet.channel_id);
+            let mut queue = queue_arc.lock();
             queue.extend(
                 samples
                     .iter()
@@ -3231,8 +3907,11 @@ impl StudioApp {
         let mut incoming = Vec::new();
         let mut rf_packets = Vec::new();
         if let Some(rx) = &self.events {
-            while let Ok(packet) = rx.try_recv() {
-                rf_packets.push(packet);
+            while let Ok(event) = rx.try_recv() {
+                if let Some(source) = event.source {
+                    self.packet_sources.insert(event.packet.id, source);
+                }
+                rf_packets.push(event.packet);
             }
         }
         for packet in rf_packets {
@@ -3240,8 +3919,20 @@ impl StudioApp {
                 && generic.protocol == "DAB"
                 && !generic.dab_services.is_empty()
             {
-                self.dab_services
-                    .insert(packet.channel_id, generic.dab_services.clone());
+                let radio_id = self
+                    .packet_sources
+                    .get(&packet.id)
+                    .map(|source| source.radio_id)
+                    .unwrap_or(self.active_radio_id);
+                if radio_id == self.active_radio_id {
+                    self.dab_services
+                        .insert(packet.channel_id, generic.dab_services.clone());
+                } else if let Some(unit) =
+                    self.radios.iter_mut().find(|unit| unit.id == radio_id)
+                {
+                    unit.dab_services
+                        .insert(packet.channel_id, generic.dab_services.clone());
+                }
             }
             if let ProtocolRecord::Generic(generic) = &packet.protocol
                 && generic.protocol == "FreeDV"
@@ -3359,12 +4050,11 @@ impl StudioApp {
                 match self.voice_decoder.decode(frame) {
                     Ok(samples) if !samples.is_empty() => {
                         let volume = self
-                            .channels
-                            .iter()
-                            .find(|channel| channel.id == packet.channel_id)
+                            .channel_by_id_any(packet.channel_id)
                             .map(|channel| channel.config.monitor_volume.clamp(0.0, 2.0))
                             .unwrap_or(1.0);
-                        let mut queue = self.voice_queue.lock();
+                        let queue_arc = self.voice_queue_for_channel(packet.channel_id);
+            let mut queue = queue_arc.lock();
                         queue.extend(
                             samples
                                 .iter()
@@ -3400,7 +4090,7 @@ impl StudioApp {
             }
             if let ProtocolRecord::Dv(frame) = &packet.protocol
                 && let Some(summary) = dv_voice_summary(frame)
-                && let Some(channel) = self.channels.iter_mut().find(|c| c.id == packet.channel_id)
+                && let Some(channel) = self.channel_by_id_any_mut(packet.channel_id)
             {
                 channel.heard = Some(Heard {
                     text: summary,
@@ -3410,7 +4100,7 @@ impl StudioApp {
             if self.follow_newest && !self.feed_paused {
                 self.selected = Some(packet.id);
             }
-            if let Some(channel) = self.channels.iter_mut().find(|c| c.id == packet.channel_id) {
+            if let Some(channel) = self.channel_by_id_any_mut(packet.channel_id) {
                 channel.packets += 1;
             }
             if packet.protocol.is_ax25() {
@@ -3418,7 +4108,13 @@ impl StudioApp {
                     if let Some(server) = &self.kiss_server {
                         server.send_ax25(&packet.raw);
                     }
-                    if let Some(client) = &self.aprs_is_client
+                    let upload_allowed = self
+                        .packet_sources
+                        .get(&packet.id)
+                        .map(|source| !source.playback)
+                        .unwrap_or(!self.session_is_playback);
+                    if upload_allowed
+                        && let Some(client) = &self.aprs_is_client
                         && let Ok(frame) = Ax25Frame::parse(&packet.raw)
                     {
                         client.upload_frame(&frame);
@@ -3453,9 +4149,7 @@ impl StudioApp {
             return false;
         }
         let channel_label = self
-            .channels
-            .iter()
-            .find(|channel| channel.id == packet.channel_id)
+            .channel_by_id_any(packet.channel_id)
             .map(|channel| channel.config.label.as_str())
             .unwrap_or("");
         let fields = packet_search_terms(packet, channel_label);
@@ -4760,7 +5454,12 @@ impl StudioApp {
     /// decodes of the enabled ADIF modes are reported; recordings, restored
     /// session packets and APRS-IS traffic are ignored.
     fn report_pskreporter(&mut self, packet: &DecodedPacket) {
-        let Some(report) = pskreporter_report(packet, self.session_is_playback) else {
+        let playback = self
+            .packet_sources
+            .get(&packet.id)
+            .map(|source| source.playback)
+            .unwrap_or(self.session_is_playback);
+        let Some(report) = pskreporter_report(packet, playback) else {
             return;
         };
         if let Some(client) = &self.pskreporter_client {
@@ -4923,6 +5622,7 @@ impl StudioApp {
 
     fn start_scheduled_recordings(&mut self) {
         let schedule = self.recording_schedule.clone();
+        self.schedule_target_radio = Some(self.active_radio_id);
         let mut started = Vec::new();
         let mut errors = Vec::new();
         if schedule.play_iq {
@@ -4990,12 +5690,50 @@ impl StudioApp {
         ) {
             Some(ScheduleEvent::Start) => self.start_scheduled_recordings(),
             Some(ScheduleEvent::Stop) => {
-                let stopped = self.stop_all_recordings();
-                let playback_stopped = self.schedule_playback_active;
-                if playback_stopped {
-                    self.schedule_playback_active = false;
-                    self.stop_radio();
-                }
+                let target = self.schedule_target_radio.take();
+                let (stopped, playback_stopped) = match target {
+                    Some(id) if id != self.active_radio_id => {
+                        let (iq, playback) = if let Some(unit) =
+                            self.radios.iter_mut().find(|unit| unit.id == id)
+                        {
+                            let iq = {
+                                let mut control = unit.recorder.lock();
+                                let active = control.is_recording();
+                                control.stop();
+                                active
+                            };
+                            let playback = unit.schedule_playback_active;
+                            if playback {
+                                unit.schedule_playback_active = false;
+                                stop_radio_unit_session(unit, &self.channel_sinks);
+                            }
+                            (iq, playback)
+                        } else {
+                            (false, false)
+                        };
+                        let mut stopped = iq || self.stop_monitored_audio_recording();
+                        stopped |= self.stop_all_channel_recordings() > 0;
+                        if !self.voice_writers.is_empty() {
+                            if let Err(error) = self.stop_dv_voice_recording() {
+                                self.last_error = Some(error);
+                            }
+                            stopped = true;
+                        }
+                        if playback {
+                            self.poll_events();
+                        }
+                        (stopped, playback)
+                    }
+                    _ => {
+                        let stopped = self.stop_all_recordings();
+                        let playback_stopped = self.schedule_playback_active;
+                        if playback_stopped {
+                            self.schedule_playback_active = false;
+                            self.stop_radio();
+                        }
+                        (stopped, playback_stopped)
+                    }
+                };
                 if stopped || playback_stopped {
                     self.status_msg = "Scheduled recording stopped".into();
                 } else {
@@ -5323,6 +6061,7 @@ impl eframe::App for StudioApp {
         self.last_frame = Instant::now();
         self.fps += 0.1 * (1.0 / dt - self.fps);
 
+        self.poll_background_radios();
         self.poll_events();
         self.poll_rds_log();
         self.tick_auto_gain();
@@ -5435,38 +6174,146 @@ impl StudioApp {
                     ui.add_space(10.0);
                     ui.separator();
 
-                    let current = self
+                    // Active-radio selector: configured radios first (all keep
+                    // streaming in the background), then unused hardware to
+                    // add another radio on.
+                    enum RadioMenuAction {
+                        Switch(u32),
+                        Add(usize),
+                        RemoveActive,
+                    }
+                    let active_label = if self.active_radio_label.is_empty() {
+                        self.devices
+                            .get(self.device_index)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "No SDR device".into())
+                    } else {
+                        self.active_radio_label.clone()
+                    };
+                    let current = format!(
+                        "{} · {:.4} MHz{}",
+                        active_label,
+                        self.radio_cfg.center_hz / 1e6,
+                        if self.running() { " ●" } else { "" }
+                    );
+                    // Configured radios with display metadata.
+                    let mut radio_entries: Vec<(u32, String, bool)> = Vec::new();
+                    radio_entries.push((
+                        self.active_radio_id,
+                        format!(
+                            "{} · {:.4} MHz{}",
+                            active_label,
+                            self.radio_cfg.center_hz / 1e6,
+                            if self.running() { " · RX" } else { " · stopped" }
+                        ),
+                        true,
+                    ));
+                    for unit in &self.radios {
+                        let rx = unit
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.status.streaming.load(Ordering::Relaxed));
+                        let state = if unit.last_error.is_some() {
+                            " · error"
+                        } else if rx {
+                            " · RX"
+                        } else {
+                            " · stopped"
+                        };
+                        radio_entries.push((
+                            unit.id,
+                            format!(
+                                "{} · {:.4} MHz{}",
+                                unit.label,
+                                unit.radio_cfg.center_hz / 1e6,
+                                state
+                            ),
+                            false,
+                        ));
+                    }
+                    let active_identity = self
                         .devices
                         .get(self.device_index)
-                        .map(|d| format!("{} · {}", d.backend.label(), d.name))
-                        .unwrap_or_else(|| "No SDR device".into());
-                    let entries: Vec<(usize, String)> = self
+                        .map(|d| (d.backend, d.serial.clone(), d.tuner, d.name.clone()));
+                    let used_identities: Vec<(BackendKind, String, u8, String)> = self
+                        .radios
+                        .iter()
+                        .filter_map(|unit| {
+                            self.devices.get(unit.device_index).map(|d| {
+                                (d.backend, d.serial.clone(), d.tuner, d.name.clone())
+                            })
+                        })
+                        .chain(active_identity.clone())
+                        .collect();
+                    let add_entries: Vec<(usize, String)> = self
                         .devices
                         .iter()
                         .enumerate()
-                        .map(|(i, d)| (i, format!("{} · {}", d.backend.label(), d.name)))
+                        .filter(|(_, d)| {
+                            !radio::device_in_use(d)
+                                && !used_identities.iter().any(|(b, s, t, n)| {
+                                    *b == d.backend
+                                        && *s == d.serial
+                                        && *t == d.tuner
+                                        && *n == d.name
+                                })
+                        })
+                        .map(|(i, d)| (i, format!("Add {} · {}", d.backend.label(), d.name)))
                         .collect();
-                    let mut chosen = None;
+                    let mut action = None;
                     egui::ComboBox::from_id_salt("device")
-                        .selected_text(if self.devices.is_empty() {
+                        .selected_text(if self.devices.is_empty() && self.radios.is_empty() {
                             "No device".to_owned()
                         } else {
                             current
                         })
-                        .width(250.0)
+                        .width(280.0)
                         .show_ui(ui, |ui| {
-                            for (i, label) in &entries {
+                            for (id, label, is_active) in &radio_entries {
                                 if ui
-                                    .selectable_label(self.device_index == *i, label)
+                                    .selectable_label(*is_active, label)
+                                    .on_hover_text(
+                                        "Select active radio (background radios keep running)",
+                                    )
                                     .clicked()
                                 {
-                                    chosen = Some(*i);
+                                    action = Some(RadioMenuAction::Switch(*id));
+                                }
+                            }
+                            if !add_entries.is_empty() {
+                                ui.separator();
+                                for (index, label) in &add_entries {
+                                    if ui
+                                        .selectable_label(false, label)
+                                        .on_hover_text("Start another radio on this device")
+                                        .clicked()
+                                    {
+                                        action = Some(RadioMenuAction::Add(*index));
+                                    }
+                                }
+                            }
+                            if !self.radios.is_empty() {
+                                ui.separator();
+                                if ui
+                                    .selectable_label(false, "Remove current radio")
+                                    .clicked()
+                                {
+                                    action = Some(RadioMenuAction::RemoveActive);
                                 }
                             }
                         });
-                    if let Some(i) = chosen {
-                        self.device_index = i;
-                        self.start_radio();
+                    match action {
+                        Some(RadioMenuAction::Switch(id)) => {
+                            self.switch_active_radio(id);
+                        }
+                        Some(RadioMenuAction::Add(index)) => {
+                            self.add_radio(index);
+                        }
+                        Some(RadioMenuAction::RemoveActive) => {
+                            let active = self.active_radio_id;
+                            self.remove_radio(active);
+                        }
+                        None => {}
                     }
                     if ui.button("Rescan").clicked() {
                         self.rescan();
@@ -9032,9 +9879,17 @@ impl StudioApp {
                 self.feed_kind = filter;
             }
             let mut channel_entries: Vec<(u32, String)> = self
-                .channels
-                .iter()
-                .map(|channel| (channel.id, channel_name(channel.id, &channel.config.label)))
+                .all_channels()
+                .map(|channel| {
+                    let base = channel_name(channel.id, &channel.config.label);
+                    let label = self.radio_label_for(channel.radio_id);
+                    let name = if label.is_empty() {
+                        base
+                    } else {
+                        format!("{base} · {label}")
+                    };
+                    (channel.id, name)
+                })
                 .collect();
             channel_entries.push((APRS_IS_CHANNEL, channel_name(APRS_IS_CHANNEL, "")));
             if self
@@ -16351,6 +17206,93 @@ pub(crate) struct Persisted {
     multiscreen_tile: Option<u16>,
     #[serde(default)]
     multiscreen_show_radio: Option<bool>,
+    /// Saved radios (active first) for multi-SDR restore.  Empty in older
+    /// configs, which migrate from the flat fields above.
+    #[serde(default)]
+    radios: Vec<PersistedRadio>,
+    #[serde(default)]
+    active_radio: usize,
+}
+
+/// Per-radio persisted configuration (one radio's hardware settings, channel
+/// fleet and view state).
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct PersistedRadio {
+    device: String,
+    #[serde(default)]
+    device_serial: String,
+    #[serde(default)]
+    label: String,
+    center_hz: f64,
+    sample_rate: f64,
+    lna_state: u8,
+    if_gr_db: i32,
+    auto_gain: bool,
+    bias_t: bool,
+    rf_notch: bool,
+    dab_notch: bool,
+    agc: bool,
+    rtl_gain_db: f64,
+    rtl_agc: bool,
+    hackrf_lna_db: u32,
+    hackrf_vga_db: u32,
+    hackrf_amp: bool,
+    ppm: f64,
+    channels: Vec<PersistedChannel>,
+    active_channel: Option<u32>,
+    monitored_channels: Vec<u32>,
+    view_span_hz: Option<f64>,
+    view_offset_hz: f64,
+    peak_hold: bool,
+    colormap: String,
+    fft_size: usize,
+    spectrum_smoothing: f32,
+    scan_dwell_s: f64,
+    rows_per_second: f32,
+}
+
+impl PersistedRadio {
+    fn radio_config(&self) -> RadioConfig {
+        RadioConfig {
+            center_hz: if self.center_hz > 0.0 {
+                self.center_hz
+            } else {
+                144_800_000.0
+            },
+            sample_rate: if self.sample_rate > 0.0 {
+                self.sample_rate
+            } else {
+                2_048_000.0
+            },
+            lna_state: self.lna_state,
+            if_gr_db: if self.if_gr_db > 0 { self.if_gr_db } else { 40 },
+            auto_gain: self.auto_gain,
+            bias_t: self.bias_t,
+            rf_notch: self.rf_notch,
+            dab_notch: self.dab_notch,
+            agc: self.agc,
+            rtl_gain_db: if self.rtl_gain_db > 0.0 {
+                self.rtl_gain_db
+            } else {
+                30.0
+            },
+            rtl_agc: self.rtl_agc,
+            hackrf_lna_db: if self.hackrf_lna_db > 0 {
+                self.hackrf_lna_db
+            } else {
+                24
+            },
+            hackrf_vga_db: if self.hackrf_vga_db > 0 {
+                self.hackrf_vga_db
+            } else {
+                30
+            },
+            hackrf_amp: self.hackrf_amp,
+            ppm: self.ppm,
+            ..RadioConfig::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -20337,6 +21279,7 @@ fn channel_filter_matches(selected: Option<u32>, channel_id: u32) -> bool {
 
 /// Keep the audible-channel mask for channels that still exist; when none of
 /// the preferred IDs survive, default to the first channel.
+#[allow(dead_code)]
 fn monitor_mask_for(ids: &[u32], preferred: u64) -> u64 {
     let valid = ids
         .iter()
@@ -20424,6 +21367,45 @@ impl Persisted {
             },
             self.maximized.unwrap_or(false),
         )
+    }
+
+    /// Saved radios with backward-compatible migration from the old flat
+    /// single-radio fields.
+    fn saved_radios(&self) -> Vec<PersistedRadio> {
+        if !self.radios.is_empty() {
+            return self.radios.clone();
+        }
+        vec![PersistedRadio {
+            device: self.device.clone(),
+            device_serial: String::new(),
+            label: String::new(),
+            center_hz: self.center_hz,
+            sample_rate: self.sample_rate,
+            lna_state: self.lna_state,
+            if_gr_db: self.if_gr_db,
+            auto_gain: self.auto_gain,
+            bias_t: self.bias_t,
+            rf_notch: self.rf_notch,
+            dab_notch: self.dab_notch,
+            agc: self.agc,
+            rtl_gain_db: self.rtl_gain_db,
+            rtl_agc: self.rtl_agc,
+            hackrf_lna_db: self.hackrf_lna_db,
+            hackrf_vga_db: self.hackrf_vga_db,
+            hackrf_amp: self.hackrf_amp,
+            ppm: self.ppm,
+            channels: self.channels.clone(),
+            active_channel: self.active_channel,
+            monitored_channels: self.monitored_channels.clone(),
+            view_span_hz: self.view_span_hz,
+            view_offset_hz: self.view_offset_hz,
+            peak_hold: self.peak_hold,
+            colormap: self.colormap.clone(),
+            fft_size: self.fft_size,
+            spectrum_smoothing: self.spectrum_smoothing,
+            scan_dwell_s: self.scan_dwell_s,
+            rows_per_second: self.rows_per_second,
+        }]
     }
 
     fn radio_config(&self) -> RadioConfig {
@@ -20646,6 +21628,129 @@ fn save_config(app: &StudioApp) {
     }
     let (ms_open, ms_x, ms_y, ms_w, ms_h, ms_maximized, ms_tile, ms_show_radio) =
         multiscreen_persisted(&app.multi);
+    let active_channels_persisted: Vec<PersistedChannel> = if app.channels.is_empty() {
+        app.dsp_cfg
+            .channels
+            .iter()
+            .map(|c| {
+                persisted_channel(
+                    c.id,
+                    c,
+                    app.initial_decode.get(&c.id).unwrap_or(&app.decode_cfg),
+                )
+            })
+            .collect()
+    } else {
+        app.channels
+            .iter()
+            .map(|c| persisted_channel(c.id, &c.config, &c.decode_cfg))
+            .collect()
+    };
+    let active_channel_ids: Vec<u32> = if app.channels.is_empty() {
+        app.dsp_cfg.channels.iter().map(|c| c.id).collect()
+    } else {
+        app.channels.iter().map(|c| c.id).collect()
+    };
+    let active_monitored: Vec<u32> = active_channel_ids
+        .iter()
+        .copied()
+        .filter(|id| app.monitored(*id))
+        .collect();
+    let active_device = app.devices.get(app.device_index);
+    let mut radios = Vec::with_capacity(1 + app.radios.len());
+    radios.push(PersistedRadio {
+        device: active_device.map(|d| d.name.clone()).unwrap_or_default(),
+        device_serial: active_device.map(|d| d.serial.clone()).unwrap_or_default(),
+        label: app.active_radio_label.clone(),
+        center_hz: app.radio_cfg.center_hz,
+        sample_rate: app.radio_cfg.sample_rate,
+        lna_state: app.radio_cfg.lna_state,
+        if_gr_db: app.radio_cfg.if_gr_db,
+        auto_gain: app.radio_cfg.auto_gain,
+        bias_t: app.radio_cfg.bias_t,
+        rf_notch: app.radio_cfg.rf_notch,
+        dab_notch: app.radio_cfg.dab_notch,
+        agc: app.radio_cfg.agc,
+        rtl_gain_db: app.radio_cfg.rtl_gain_db,
+        rtl_agc: app.radio_cfg.rtl_agc,
+        hackrf_lna_db: app.radio_cfg.hackrf_lna_db,
+        hackrf_vga_db: app.radio_cfg.hackrf_vga_db,
+        hackrf_amp: app.radio_cfg.hackrf_amp,
+        ppm: app.radio_cfg.ppm,
+        channels: active_channels_persisted.clone(),
+        active_channel: Some(app.active_channel),
+        monitored_channels: active_monitored.clone(),
+        view_span_hz: app.view_span,
+        view_offset_hz: app.view_offset_hz,
+        peak_hold: app.peak_hold,
+        colormap: app.colormap.label().to_lowercase(),
+        fft_size: app.dsp_cfg.fft_size,
+        spectrum_smoothing: app.dsp_cfg.spectrum_smoothing,
+        scan_dwell_s: app.scan_dwell_s,
+        rows_per_second: app.dsp_cfg.rows_per_second,
+    });
+    for unit in &app.radios {
+        let channels: Vec<PersistedChannel> = if unit.channels.is_empty() {
+            unit.dsp_cfg
+                .channels
+                .iter()
+                .map(|c| {
+                    persisted_channel(
+                        c.id,
+                        c,
+                        unit.initial_decode.get(&c.id).unwrap_or(&unit.decode_cfg),
+                    )
+                })
+                .collect()
+        } else {
+            unit.channels
+                .iter()
+                .map(|c| persisted_channel(c.id, &c.config, &c.decode_cfg))
+                .collect()
+        };
+        let chan_ids: Vec<u32> = if unit.channels.is_empty() {
+            unit.dsp_cfg.channels.iter().map(|c| c.id).collect()
+        } else {
+            unit.channels.iter().map(|c| c.id).collect()
+        };
+        let monitored: Vec<u32> = chan_ids
+            .iter()
+            .copied()
+            .filter(|id| *id < 64 && app.monitored(*id))
+            .collect();
+        let dev = app.devices.get(unit.device_index);
+        radios.push(PersistedRadio {
+            device: dev.map(|d| d.name.clone()).unwrap_or_default(),
+            device_serial: dev.map(|d| d.serial.clone()).unwrap_or_default(),
+            label: unit.label.clone(),
+            center_hz: unit.radio_cfg.center_hz,
+            sample_rate: unit.radio_cfg.sample_rate,
+            lna_state: unit.radio_cfg.lna_state,
+            if_gr_db: unit.radio_cfg.if_gr_db,
+            auto_gain: unit.radio_cfg.auto_gain,
+            bias_t: unit.radio_cfg.bias_t,
+            rf_notch: unit.radio_cfg.rf_notch,
+            dab_notch: unit.radio_cfg.dab_notch,
+            agc: unit.radio_cfg.agc,
+            rtl_gain_db: unit.radio_cfg.rtl_gain_db,
+            rtl_agc: unit.radio_cfg.rtl_agc,
+            hackrf_lna_db: unit.radio_cfg.hackrf_lna_db,
+            hackrf_vga_db: unit.radio_cfg.hackrf_vga_db,
+            hackrf_amp: unit.radio_cfg.hackrf_amp,
+            ppm: unit.radio_cfg.ppm,
+            channels,
+            active_channel: Some(unit.active_channel),
+            monitored_channels: monitored,
+            view_span_hz: unit.view_span,
+            view_offset_hz: unit.view_offset_hz,
+            peak_hold: unit.peak_hold,
+            colormap: unit.colormap.label().to_lowercase(),
+            fft_size: unit.dsp_cfg.fft_size,
+            spectrum_smoothing: unit.dsp_cfg.spectrum_smoothing,
+            scan_dwell_s: unit.scan_dwell_s,
+            rows_per_second: unit.dsp_cfg.rows_per_second,
+        });
+    }
     let persisted = Persisted {
         device: app
             .devices
@@ -20689,11 +21794,7 @@ fn save_config(app: &StudioApp) {
         maximized: Some(app.maximized),
         left_pane: Some(app.left_width),
         right_pane: Some(app.right_width),
-        channels: app
-            .channels
-            .iter()
-            .map(|c| persisted_channel(c.id, &c.config, &c.decode_cfg))
-            .collect(),
+        channels: active_channels_persisted,
         presets: app.presets.clone(),
         preset_selected_name: app
             .preset_selected
@@ -20711,9 +21812,7 @@ fn save_config(app: &StudioApp) {
         rows_per_second: app.dsp_cfg.rows_per_second,
         map_view: app.map_view,
         active_channel: Some(app.active_channel),
-        monitored_channels: (1..=MAX_DECODERS as u32)
-            .filter(|id| app.monitored(*id))
-            .collect(),
+        monitored_channels: active_monitored,
         feed_filter: app.filter.clone(),
         feed_kind: feed_kind_key(app.feed_kind),
         feed_channel: app.feed_channel,
@@ -20750,6 +21849,8 @@ fn save_config(app: &StudioApp) {
         multiscreen_maximized: ms_maximized,
         multiscreen_tile: ms_tile,
         multiscreen_show_radio: ms_show_radio,
+        radios,
+        active_radio: 0,
     };
     if let Ok(text) = toml::to_string_pretty(&persisted) {
         // Write via a temporary file so a crash cannot leave a truncated config.
@@ -22337,6 +23438,61 @@ mod tests {
         // Nothing preferred (fresh install): the first channel is audible.
         assert_eq!(monitor_mask_for(&[4, 5], 0), 1 << 4);
         assert_eq!(monitor_mask_for(&[], 0b1010), 0);
+    }
+
+    #[test]
+    fn persisted_radios_round_trip_and_legacy_migration() {
+        let mut legacy = Persisted::default();
+        legacy.device = "RSPdx (A)".into();
+        legacy.center_hz = 433_920_000.0;
+        legacy.sample_rate = 2_048_000.0;
+        legacy.channels = vec![PersistedChannel {
+            id: 2,
+            offset_hz: -25_000.0,
+            bandwidth_hz: 12_500.0,
+            audio_filter_hz: 4_500.0,
+            monitor_squelch: true,
+            squelch_db: 8.0,
+            monitor_volume: 1.0,
+            ..PersistedChannel::default()
+        }];
+        let migrated = legacy.saved_radios();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].device, "RSPdx (A)");
+        assert_eq!(migrated[0].center_hz, 433_920_000.0);
+        assert_eq!(migrated[0].channels.len(), 1);
+        assert_eq!(migrated[0].channels[0].offset_hz, -25_000.0);
+
+        let mut multi = Persisted::default();
+        multi.radios = vec![
+            migrated[0].clone(),
+            PersistedRadio {
+                device: "RTL-SDR".into(),
+                label: "433 MHz".into(),
+                center_hz: 433_920_000.0,
+                sample_rate: 1_024_000.0,
+                rtl_gain_db: 30.0,
+                hackrf_lna_db: 24,
+                hackrf_vga_db: 30,
+                ..Default::default()
+            },
+        ];
+        let text = toml::to_string(&multi).expect("serialise");
+        let back: Persisted = toml::from_str(&text).expect("deserialise");
+        assert_eq!(back.radios.len(), 2);
+        assert_eq!(back.saved_radios()[1].device, "RTL-SDR");
+        assert_eq!(back.saved_radios()[1].center_hz, 433_920_000.0);
+        assert_eq!(back.saved_radios()[1].radio_config().sample_rate, 1_024_000.0);
+
+        // Configs written before multi-radio support have no `radios` array
+        // and migrate from the flat single-radio fields.
+        let old: Persisted =
+            toml::from_str("device = \"RSP1A\"\ncenter_hz = 145500000.0\nsample_rate = 2048000.0")
+                .expect("legacy config");
+        assert!(old.radios.is_empty());
+        assert_eq!(old.saved_radios().len(), 1);
+        assert_eq!(old.saved_radios()[0].device, "RSP1A");
+        assert_eq!(old.saved_radios()[0].center_hz, 145_500_000.0);
     }
 
     #[test]

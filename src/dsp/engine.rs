@@ -473,6 +473,7 @@ struct Engine {
     /// Cumulative hardware dropped-sample counter last observed from
     /// [`RadioStatus`], and the dropped IQ pairs not yet applied to channel
     /// timelines.
+    #[cfg_attr(not(test), allow(dead_code))]
     dropped_observed: u64,
     pending_drop_pairs: u64,
     /// Fractional audio-frame remainder from dropped chunks smaller than
@@ -586,6 +587,7 @@ impl Engine {
     /// absolute audio timestamps stay aligned with wall-clock slots (FT8 and
     /// other UTC-scheduled decoders).  A counter reset from the UI restarts
     /// the baseline without discarding already-applied gaps.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sync_dropped(&mut self, total_dropped_pairs: u64) {
         if total_dropped_pairs >= self.dropped_observed {
             self.apply_drop(total_dropped_pairs - self.dropped_observed);

@@ -355,7 +355,6 @@ fn draw(ui: &mut Ui, state: &Arc<Mutex<MultiScreenUi>>) {
     };
     let max_prog = state.lock().maximized_program;
     let show_radio = state.lock().show_radio;
-    let fullscreen = state.lock().fullscreen;
     let all_programs = hub.programs();
     let programs: Vec<DvbTProgram> = all_programs
         .iter()
@@ -368,7 +367,6 @@ fn draw(ui: &mut Ui, state: &Arc<Mutex<MultiScreenUi>>) {
             state.lock().maximized_program = None;
         }
     }
-    let mut maximized = state.lock().maximized_program;
     // Fullscreen hotkey: F toggles native fullscreen for the current DVB
     // stream; from the grid it first maximises the selected (or first video)
     // programme so the whole monitor shows that stream.
@@ -400,7 +398,7 @@ fn draw(ui: &mut Ui, state: &Arc<Mutex<MultiScreenUi>>) {
             }
         }
     }
-    maximized = state.lock().maximized_program;
+    let maximized = state.lock().maximized_program;
     // Only feed the visible programme's video decoder when one tile is
     // maximised; hidden programmes stay idle instead of competing with the
     // live DVB decoder/DSP on every core.
