@@ -737,6 +737,41 @@ fn stop_radio_unit_session(
     unit.channels.clear();
 }
 
+/// Progress of a broadcast-reference ppm calibration run (DVB-T/T2/DAB CFO).
+#[derive(Clone, Debug)]
+struct PpmCalibration {
+    started: Instant,
+    mode: DecodeMode,
+    radio_id: u32,
+    channel_id: u32,
+    freq_hz: f64,
+    source: &'static str,
+    cfo_sum_hz: f64,
+    samples: u64,
+    last_cfo_hz: Option<f64>,
+}
+
+/// Broadcast-reference ppm calibration averages residual decoder CFO for a
+/// minute to average out transmitter/measurement noise.
+const PPM_CAL_DURATION: Duration = Duration::from_secs(60);
+
+/// Residual carrier offset to receiver ppm correction:
+/// CFO > 0 means the signal appears above the tuned centre (LO/crystal low),
+/// so the correction that cancels it is negative in the crystal-error sense
+/// used by the radio ppm controls.
+fn ppm_delta_from_cfo(cfo_hz: f64, freq_hz: f64) -> f64 {
+    if !cfo_hz.is_finite() || !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return 0.0;
+    }
+    -cfo_hz / freq_hz * 1e6
+}
+
+/// Choose a constellation plot height that makes the square I/Q frame use
+/// most of the available panel width instead of leaving wide side margins.
+fn constellation_height(width: f32) -> f32 {
+    width.clamp(180.0, 460.0)
+}
+
 pub struct StudioApp {
     devices: Vec<DeviceDescriptor>,
     device_index: usize,
@@ -1004,6 +1039,8 @@ pub struct StudioApp {
     /// When set, reset the auto-gain environment once tuning has been idle
     /// past this instant (debounces continuous drags/retunes).
     auto_gain_settle_at: Option<Instant>,
+    /// In-progress broadcast-reference ppm calibration.
+    ppm_calibration: Option<PpmCalibration>,
 }
 
 /// Preset list rows for the toolbar menu: `(stored index, name, centre Hz,
@@ -1520,6 +1557,7 @@ impl StudioApp {
             last_proc_sample: Instant::now() - Duration::from_secs(2),
             last_cpu_ticks: 0,
             auto_gain_ctl: AutoGain::default(),
+            ppm_calibration: None,
             auto_gain_origin: Instant::now(),
             auto_gain_settle_at: None,
         };
@@ -2132,6 +2170,130 @@ impl StudioApp {
 
     fn active(&self) -> Option<&ChannelUi> {
         self.channels.iter().find(|c| c.id == self.active_channel)
+    }
+
+    /// Residual carrier offset and reference frequency of the active channel,
+    /// when it is a locked DVB-T/T2 or DAB decoder that measures CFO.
+    fn active_signal_cfo(&self) -> Option<(f64, f64, &'static str, DecodeMode)> {
+        let channel = self.active()?;
+        let freq_hz = self.radio_cfg.center_hz + channel.config.offset_hz;
+        if !freq_hz.is_finite() || freq_hz <= 0.0 {
+            return None;
+        }
+        match channel.decode_cfg.mode {
+            DecodeMode::Dvbt | DecodeMode::Dvbt2 => {
+                let status = channel.dvbt_hub.as_ref()?.status();
+                if !status.locked {
+                    return None;
+                }
+                let cfo = status.cfo_hz?;
+                let source = if channel.decode_cfg.mode == DecodeMode::Dvbt2 {
+                    "DVB-T2"
+                } else {
+                    "DVB-T"
+                };
+                Some((cfo, freq_hz, source, channel.decode_cfg.mode))
+            }
+            DecodeMode::Dab => {
+                let dab = channel.dab_status.as_ref()?.lock().clone();
+                if !dab.synced {
+                    return None;
+                }
+                Some((
+                    dab.freq_offset_hz as f64,
+                    freq_hz,
+                    "DAB",
+                    DecodeMode::Dab,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn ppm_limits(&self) -> (f64, f64) {
+        match self.devices.get(self.device_index).map(|d| d.backend) {
+            Some(BackendKind::Sdrplay) => (-50.0, 50.0),
+            Some(BackendKind::RtlSdr) => (-100.0, 100.0),
+            _ => (-100.0, 100.0),
+        }
+    }
+
+    /// Advance an in-progress broadcast-reference ppm calibration: sample the
+    /// locked decoder's residual CFO each UI frame, then apply the averaged
+    /// correction after [`PPM_CAL_DURATION`].
+    fn advance_ppm_calibration(&mut self) {
+        let Some(cal) = self.ppm_calibration.as_ref() else {
+            return;
+        };
+        let (mode, radio_id, channel_id, freq_hz) =
+            (cal.mode, cal.radio_id, cal.channel_id, cal.freq_hz);
+        let active_freq = self
+            .active()
+            .map(|c| self.radio_cfg.center_hz + c.config.offset_hz);
+        let mode_ok = self
+            .active()
+            .is_some_and(|c| c.decode_cfg.mode == mode);
+        let freq_ok = active_freq.is_some_and(|f| (f - freq_hz).abs() <= 1.0);
+        if self.session.is_none()
+            || self.active_channel != channel_id
+            || self.active_radio_id != radio_id
+            || !mode_ok
+            || !freq_ok
+        {
+            self.ppm_calibration = None;
+            self.notify("PPM calibration cancelled: channel changed");
+            return;
+        }
+        if let Some((cfo, _, _, _)) = self.active_signal_cfo()
+            && cfo.is_finite()
+            && let Some(cal) = self.ppm_calibration.as_mut()
+        {
+            cal.cfo_sum_hz += cfo;
+            cal.samples += 1;
+            cal.last_cfo_hz = Some(cfo);
+        }
+        let finished = self
+            .ppm_calibration
+            .as_ref()
+            .is_some_and(|c| c.started.elapsed() >= PPM_CAL_DURATION);
+        if finished {
+            let cal = self.ppm_calibration.take().expect("active calibration");
+            self.apply_ppm_calibration(cal);
+        }
+    }
+
+    fn apply_ppm_calibration(&mut self, cal: PpmCalibration) {
+        if cal.samples == 0 {
+            self.notify(format!(
+                "PPM calibration from {} failed: no locked CFO samples",
+                cal.source
+            ));
+            return;
+        }
+        let mean_cfo_hz = cal.cfo_sum_hz / cal.samples as f64;
+        let delta_ppm = ppm_delta_from_cfo(mean_cfo_hz, cal.freq_hz);
+        let (min_ppm, max_ppm) = self.ppm_limits();
+        let old_ppm = self.radio_cfg.ppm;
+        let mut new_ppm = (old_ppm + delta_ppm).clamp(min_ppm, max_ppm);
+        if matches!(
+            self.devices.get(self.device_index).map(|d| d.backend),
+            Some(BackendKind::RtlSdr)
+        ) {
+            // librtlsdr's frequency-correction API takes whole ppm.
+            new_ppm = new_ppm.round();
+        }
+        self.radio_cfg.ppm = new_ppm;
+        if let Some(session) = &self.session {
+            session.send(RadioCommand::SetPpm(new_ppm));
+        }
+        self.notify(format!(
+            "PPM calibrated from {} (CFO {:+.1} Hz at {:.3} MHz): {:.2} → {:.2} ppm",
+            cal.source,
+            mean_cfo_hz,
+            cal.freq_hz / 1e6,
+            old_ppm,
+            new_ppm
+        ));
     }
 
     /// Every channel across the active radio and all background radios.
@@ -6084,6 +6246,7 @@ impl eframe::App for StudioApp {
         self.pump_channel_recordings();
         self.poll_recording_schedule();
         self.sample_process();
+        self.advance_ppm_calibration();
         let viewport = ctx.input(|i| i.viewport().clone());
         self.maximized = viewport.maximized.unwrap_or(false);
         if !self.maximized {
@@ -11635,7 +11798,8 @@ impl StudioApp {
                     if let Some(diag) = &status.constellation {
                         ui.add_space(4.0);
                         section(ui, "DVB CONSTELLATION");
-                        if draw_constellation_scatter(ui, &diag.points, diag.levels, 140.0) {
+                        let height = constellation_height(ui.available_width());
+                        if draw_constellation_scatter(ui, &diag.points, diag.levels, height) {
                             ui.label(
                                 RichText::new(format!(
                                     "{} · MER {:.1} dB · {} points",
@@ -14201,6 +14365,94 @@ impl StudioApp {
         if ppm_changed {
             if let Some(session) = &self.session {
                 session.send(RadioCommand::SetPpm(self.radio_cfg.ppm));
+            }
+        }
+        if matches!(backend, Some(BackendKind::Sdrplay) | Some(BackendKind::RtlSdr)) {
+            ui.add_space(2.0);
+            let mut cancel_calibration = false;
+            let mut start_calibration: Option<PpmCalibration> = None;
+            if let Some(cal) = &self.ppm_calibration {
+                let remaining = PPM_CAL_DURATION
+                    .saturating_sub(cal.started.elapsed())
+                    .as_secs_f32()
+                    .ceil();
+                ui.label(
+                    RichText::new(format!(
+                        "Calibrating ppm from {} … {remaining:.0} s left · {} samples · CFO {:+.1} Hz",
+                        cal.source,
+                        cal.samples,
+                        cal.last_cfo_hz.unwrap_or(0.0)
+                    ))
+                    .size(9.5)
+                    .color(MUTED),
+                );
+                if ui
+                    .small_button("Cancel ppm calibration")
+                    .on_hover_text("Stop averaging without changing the ppm setting")
+                    .clicked()
+                {
+                    cancel_calibration = true;
+                }
+            } else {
+                let signal = self.active_signal_cfo();
+                let can_calibrate = signal.is_some();
+                if ui
+                    .add_enabled(
+                        can_calibrate,
+                        egui::Button::new("Calibrate ppm from signal"),
+                    )
+                    .on_hover_text(
+                        "Average the locked broadcast decoder's carrier offset \
+                         (DVB-T, DVB-T2 or DAB) for 60 s and add the resulting \
+                         frequency correction to the SDR ppm setting",
+                    )
+                    .clicked()
+                    && let Some((cfo_hz, freq_hz, source, mode)) = signal
+                {
+                    start_calibration = Some(PpmCalibration {
+                        started: Instant::now(),
+                        mode,
+                        radio_id: self.active_radio_id,
+                        channel_id: self.active_channel,
+                        freq_hz,
+                        source,
+                        cfo_sum_hz: 0.0,
+                        samples: 0,
+                        last_cfo_hz: Some(cfo_hz),
+                    });
+                }
+                if let Some((cfo_hz, freq_hz, source, _)) = signal {
+                    ui.label(
+                        RichText::new(format!(
+                            "{source} CFO {cfo_hz:+.1} Hz at {:.3} MHz → {:+.2} ppm correction",
+                            freq_hz / 1e6,
+                            ppm_delta_from_cfo(cfo_hz, freq_hz)
+                        ))
+                        .size(9.5)
+                        .color(FAINT),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Calibration needs a locked DVB-T, DVB-T2 or DAB channel on this radio",
+                        )
+                        .size(9.5)
+                        .color(FAINT),
+                    );
+                }
+            }
+            if cancel_calibration {
+                self.ppm_calibration = None;
+                self.notify("PPM calibration cancelled");
+            }
+            if let Some(cal) = start_calibration {
+                let msg = format!(
+                    "Calibrating ppm from {} for {:.0} s…",
+                    cal.source,
+                    PPM_CAL_DURATION.as_secs_f32()
+                );
+                self.ppm_calibration = Some(cal);
+                self.notify(msg);
             }
         }
         if bias_changed {
@@ -26002,6 +26254,19 @@ mod tests {
         assert!(stations.is_empty());
         assert!(objects.is_empty());
         assert!(dv_positions.is_empty());
+    }
+
+    #[test]
+    fn ppm_calibration_sign_and_constellation_height() {
+        // Measured CFO is signal minus tuned centre; positive offset means
+        // the receiver LO is low, so the correction is negative.
+        assert!((ppm_delta_from_cfo(650.0, 650_000_000.0) + 1.0).abs() < 1e-9);
+        assert!((ppm_delta_from_cfo(-650.0, 650_000_000.0) - 1.0).abs() < 1e-9);
+        assert_eq!(ppm_delta_from_cfo(100.0, 0.0), 0.0);
+        // The square constellation frame should track the panel width.
+        assert_eq!(constellation_height(140.0), 180.0);
+        assert_eq!(constellation_height(344.0), 344.0);
+        assert_eq!(constellation_height(900.0), 460.0);
     }
 
     #[test]

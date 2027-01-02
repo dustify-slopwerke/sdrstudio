@@ -510,6 +510,9 @@ pub struct DvbTStatus {
     pub t2: Option<DvbT2Info>,
     pub services: usize,
     pub error: Option<String>,
+    /// Residual carrier frequency offset in Hz (positive = signal above the
+    /// tuned centre), when locked and measured by the decoder.
+    pub cfo_hz: Option<f64>,
     pub constellation: Option<ConstellationDiag>,
     pub stats: Vec<(String, String)>,
 }
@@ -813,6 +816,11 @@ impl DvbTHub {
         s.t2 = t2;
         s.services = services;
         s.error = error;
+    }
+
+    /// Publish the decoder's residual carrier offset for calibration UI.
+    pub fn set_cfo_hz(&self, cfo_hz: Option<f64>) {
+        self.status.lock().cfo_hz = cfo_hz;
     }
 
     pub fn set_diagnostics(

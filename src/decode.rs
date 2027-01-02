@@ -8903,6 +8903,12 @@ impl DvbDecoder {
             DvbDecoder::T2(d) => d.info().cloned(),
         }
     }
+    fn cfo_hz(&self) -> Option<f64> {
+        match self {
+            DvbDecoder::T(d) => d.link_info().map(|(_, _, _, cfo)| cfo),
+            DvbDecoder::T2(d) => d.cfo_hz(),
+        }
+    }
     fn constellation_diag(&self) -> Option<ConstellationDiag> {
         match self {
             DvbDecoder::T(d) => d.constellation().map(|c| ConstellationDiag {
@@ -8967,6 +8973,9 @@ impl DvbDecoder {
                 out.push(("Services".into(), services.to_string()));
             }
             DvbDecoder::T2(d) => {
+                if let Some(cfo) = d.cfo_hz() {
+                    out.push(("CFO".into(), format!("{cfo:+.1} Hz")));
+                }
                 out.push(("Frames".into(), d.frames_decoded().to_string()));
                 out.push(("Decode errors".into(), d.decode_errors().to_string()));
                 out.push((
@@ -9109,6 +9118,7 @@ impl DvbTEngine {
         let locked = self.decoder.locked();
         let tps = self.decoder.tps();
         let t2 = self.decoder.t2_info();
+        let cfo_hz = self.decoder.cfo_hz();
         let mut error = self.decoder.take_audio_error();
         if error.is_some() {
             self.last_error = error.take();
@@ -9143,6 +9153,7 @@ impl DvbTEngine {
         let constellation = self.decoder.constellation_diag();
         self.hub
             .set_status(locked, tps, t2, services.len(), self.last_error.take());
+        self.hub.set_cfo_hz(cfo_hz);
         self.hub.set_diagnostics(constellation, diag);
         if self.hub.video_active() {
             self.hub.forward_packets(&packets);
